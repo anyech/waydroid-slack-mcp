@@ -200,3 +200,18 @@ class Reconcile(Fixture):
         r = execute(self.req, self.grant, self.root, self.root, self.ui)
         self.assertEqual(r["reason"], "grant_id_conflict")
         self.assertFalse(self.ui.calls)
+
+    def test_stamp_survives_recovery(self):
+        self.ui.verify = lambda: False
+        self.assertEqual(self.call(), "unknown")
+        stamp = self.ui.started_us
+        self.ui = Fake()
+        self.assertEqual(self.rec()["status"], "confirmed")
+        self.assertEqual(self.ui.started_us, stamp)
+        self.assertGreater(stamp, 0)
+
+    def test_blank_grant(self):
+        self.grant["id"] = " "
+        self.assertEqual(self.rec()["reason"], "invalid_request_or_grant")
+        self.assertEqual(self.call(), "not_submitted")
+        self.assertFalse(self.ui.calls)

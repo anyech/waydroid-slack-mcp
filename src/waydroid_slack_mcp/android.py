@@ -381,7 +381,7 @@ class Android:
             self.cleanup()
         return verified
 
-    def message_ts(self, url):
+    def message_ts(self, url, parent=None):
         host = self.p["host"]
         channel = self.p["channel_id"]
         require(re.fullmatch(r"[a-z0-9-]+(?:\.enterprise)?\.slack\.com", host))
@@ -392,7 +392,10 @@ class Android:
         )
         require(m)
         ts = ".".join(m.groups())
-        require(url in (path, path + f"?thread_ts={ts}&cid={channel}"))
+        if parent:
+            require(url == path + f"?thread_ts={parent}&cid={channel}")
+        else:
+            require(url in (path, path + f"?thread_ts={ts}&cid={channel}"))
         return ts
 
     def visible(self, n):
@@ -455,7 +458,17 @@ class SelfDM(Android):
         return row
 
     def link(self, text, author=None):
-        self.tap(self.row(self.view(), text, author), True)
+        ts = self.copy_ts(self.row(self.view(), text, author), author)
+        self.row(self.view(), text, author)
+        return ts
+
+    def fresh(self, ts):
+        require(self.started_us and int(ts.replace(".", "")) > self.started_us)
+        require(ts > self.p["anchor_ts"])
+
+    def copy_ts(self, row, author=None, parent=None):
+        require(self.visible(row))
+        self.tap(row, True)
         menu = self.view()
         if author is None:
             exact(menu, "Edit message")
@@ -464,14 +477,16 @@ class SelfDM(Android):
         self.cli("io", "clipboard", "set", marker)
         require(self.cli("io", "clipboard", "get")["text"] == marker)
         self.tap(copy)
-        ts = self.message_ts(self.cli("io", "clipboard", "get")["text"])
-        self.row(self.view(), text, author)
-        return ts
+        return self.message_ts(self.cli("io", "clipboard", "get")["text"], parent)
 
     def identity(self, nodes, thread):
         if not thread:
             self.header(nodes)
-            require(not any("also send" in label(n).lower() for n in nodes))
+            require(not any(
+                n.get("identifier") == "com.Slack:id/broadcast_checkbox"
+                or "also send" in label(n).lower()
+                for n in self.controls(nodes)
+            ))
             return
         self.parent(nodes)
         self.broadcast(nodes)
@@ -554,7 +569,14 @@ class SelfDM(Android):
             self.tap(control(u, "message_input_field"))
         self.identity(self.view(), True)
 
+    @staticmethod
+    def controls(nodes):
+        return [n for n in nodes if n.get("identifier") not in {
+            "com.Slack:id/msg_text", "com.Slack:id/message_input_field", "com.Slack:id/file_name"
+        }]
+
     def chips(self, nodes):
+        nodes = self.controls(nodes)
         names = [
             label(n)[6:-6]
             for n in nodes
@@ -581,6 +603,10 @@ class SelfDM(Android):
             and not (req.get("ts") and req.get("thread_ts"))
         )
         require(re.fullmatch(self.channel_pattern, req["channel_id"]))
+        if req.get("ts"):
+            require(req["ts"] == p["anchor_ts"])
+            require(not p["anchor"].endswith(" (edited)"))
+            require(req["text"] != p["anchor"])
 
     def empty(self, u):
         require(not control(u, "message_input_field")["text"] and not self.chips(u))
@@ -663,13 +689,14 @@ class SelfDM(Android):
                     re.IGNORECASE,
                 )
                 for x in parts
-                if x.get("identifier") != "com.Slack:id/msg_text"
+                if x.get("identifier") not in ("com.Slack:id/msg_text", "com.Slack:id/file_name")
             )
         )
         return row
 
     def reconcile(self, req, p):
         self.bind(req, p)
+        self.hide_keyboard()
         u = self.view()
         self.empty(u)
         if req.get("thread_ts") and any(
@@ -694,7 +721,8 @@ class SelfDM(Android):
             u = self.view()
             self.parent(u)
             require(not control(u, "message_input_field")["text"])
-            self.delivered(walk([control(u, "replies_list")]))
+            row = self.delivered(walk([control(u, "replies_list")]))
+            self.fresh(self.copy_ts(row, parent=self.req["thread_ts"]))
         else:
             text = self.req["text"] + (" (edited)" if self.req.get("ts") else "")
             ts = self.link(text)
@@ -703,7 +731,7 @@ class SelfDM(Android):
             if self.req.get("ts"):
                 require(ts == self.req["ts"])
             else:
-                require(ts != self.p["anchor_ts"])
+                self.fresh(ts)
                 self.delivered(walk([control(u, "messages_list")]))
         self.cleanup()
         return True

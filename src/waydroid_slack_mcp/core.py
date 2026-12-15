@@ -6,6 +6,7 @@ import json
 import os
 import re
 import stat
+import time
 from contextlib import contextmanager
 
 
@@ -65,10 +66,11 @@ def execute(req, grant, root, state, ui):
     uncertain = False
     try:
         with locked(state):
+            if not isinstance(grant.get("id"), str) or not grant["id"].strip():
+                return reject("invalid_request_or_grant")
             token = sha(grant["id"].encode())
             if (
-                not grant["id"]
-                or not req["text"].strip()
+                not req["text"].strip()
                 or re.search(r"[\x00-\x09\x0b-\x1f]|<[@!#]|@\w", req["text"])
             ):
                 return reject("plain_text_only")
@@ -80,14 +82,15 @@ def execute(req, grant, root, state, ui):
             done = state / (token + ".done")
             if pending.exists() or done.exists():
                 uncertain = True
-                if not pending.exists() or pending.read_text() != fingerprint:
+                if not pending.exists() or pending.read_text().partition(":")[0] != fingerprint:
                     return reject("grant_id_conflict")
                 if done.exists() and done.read_text() == fingerprint:
                     return {"status": "confirmed", "replayed": True}
                 return {"status": "unknown", "reason": "delivery_unverified"}
             if not ui.prepare(req, grant["profile"], files):
                 return reject("preflight_failed_check_draft")
-            durable(pending, fingerprint)
+            ui.started_us = time.time_ns() // 1000
+            durable(pending, f"{fingerprint}:{ui.started_us}")
             uncertain = True
             ui.submit()
             if ui.verify():
@@ -111,25 +114,28 @@ def reconcile(req, grant, root, state, ui):
     try:
         with locked(state):
             if (
-                not grant["id"]
-                or not req["text"].strip()
+                not req["text"].strip()
                 or re.search(r"[\x00-\x09\x0b-\x1f]|<[@!#]|@\w", req["text"])
             ):
                 return reject("plain_text_only")
             fingerprint = digest(req, attachments(root, req.get("files", [])))
             if fingerprint != grant["digest"]:
                 return reject("approval_mismatch")
+            if not isinstance(grant.get("id"), str) or not grant["id"].strip():
+                return reject("invalid_request_or_grant")
             token = sha(grant["id"].encode())
             pending = state / (token + ".pending")
             done = state / (token + ".done")
             if not pending.exists():
                 return reject("no_pending_submission")
-            if pending.read_text() != fingerprint:
+            if pending.read_text().partition(":")[0] != fingerprint:
                 return reject("grant_id_conflict")
             if done.exists():
                 if done.read_text() == fingerprint:
                     return {"status": "confirmed", "replayed": True}
                 return unknown
+            stamp = pending.read_text().partition(":")[2]
+            ui.started_us = int(stamp) if re.fullmatch(r"[1-9][0-9]{15}", stamp) else None
             if ui.reconcile(req, grant["profile"]):
                 durable(done, fingerprint)
                 return {"status": "confirmed", "evidence": "native_ui_reconcile"}

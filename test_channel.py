@@ -128,3 +128,49 @@ class ChannelTests(unittest.TestCase):
         self.a.adb = Mock(return_value="Physical size: 780x838")
         with self.assertRaises(ValueError):
             self.a.bind(self.a.req, self.a.p)
+
+    def test_fresh_permalink(self):
+        a = self.a
+        a.started_us = 1700000000000004
+        for old in ("1700000000.000002", "1700000000.000004"):
+            with self.assertRaises(ValueError):
+                a.fresh(old)
+        a.fresh("1700000000.000005")
+        a.started_us = None
+        with self.assertRaises(ValueError):
+            a.fresh("1700000000.000005")
+
+    def test_reply_must_match_parent(self):
+        url = "https://test.slack.com/archives/C12345678/p1700000000000005"
+        parent = self.a.req["thread_ts"]
+        query = "?thread_ts=" + parent + "&cid=C12345678"
+        self.assertEqual(self.a.message_ts(url + query, parent), "1700000000.000005")
+        for bad in (url, url + query.replace(".000001", ".000002")):
+            with self.assertRaises(ValueError):
+                self.a.message_ts(bad, parent)
+
+    def test_status_words_in_attachment(self):
+        self.a.req["files"] = ["retry.html"]
+        self.a.delivered([n("message_layout", children=[
+            n("msg_text", "answer"), n("name", "Me"), n("file_name", "retry.html")
+        ])])
+
+    def test_ignore_message_not_broadcast_control(self):
+        a = self.a
+        a.header = Mock()
+        nodes = [n("msg_text", "Remove this and also send")]
+        a.identity(nodes, False)
+        self.assertEqual(a.chips(nodes), [])
+        with self.assertRaises(ValueError):
+            a.identity(nodes + [n("broadcast_checkbox")], False)
+
+    def test_keyboard_before_back(self):
+        a = self.a
+        a.bind = a.empty = a.parent = a.header = Mock()
+        a.view = Mock(side_effect=[[n("message_details_layout")], []])
+        events = []
+        a.hide_keyboard = lambda: events.append("hide")
+        a.back = lambda: events.append("back")
+        a.readback = lambda: True
+        self.assertTrue(a.reconcile(a.req, a.p))
+        self.assertEqual(events, ["hide", "back"])

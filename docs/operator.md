@@ -76,3 +76,17 @@ Read structuredContent or the JSON text even on isError. Only reachable and conf
 - **not_submitted** concerns this write call only. For uncalibrated_target verify the profile mode; for plain_text_only check the [input limits](../AGENTS.md). Never treat a failed later call as evidence about an earlier one.
 
 The ledger lives in ~/.local/state/waydroid-slack-mcp. Each approval ID hashes to a filename. A .pending file is written before the tap and retained even after confirmation; .done records UI confirmation. Keep both. Use the same server user and persistent home directory across restarts. Changing ID, host or ledger defeats replay protection. Store unresolved grants outside temporary directories, in a private persistent directory. After manual confirmation retire the grant; manual checks do not rewrite the ledger.
+
+### Before reconciliation
+
+Wait for the previous process to finish its operation (a client timeout does not cancel a worker). If uncertain, wait for a reachable health check on the same server user. Avoid concurrent controllers. Do not restart a write. The operator must open the same conversation, **not Home**, with a clear composer and the relevant messages, names and anchor visible. For a reply you can also start inside the correct thread with its parent visible. The check hides the keyboard and can back out of that thread; it cannot find the conversation from Home. If a draft remains, inspect it manually rather than clearing or submitting it automatically.
+
+New sends require a native permalink newer than the anchor and the local pre-submit timestamp. Replies also need the correct parent in that link. Keep the host clock synchronized. Clock skew, older pending records without time evidence, missing links or unsupported UI layouts can prevent confirmation. This is not proof of failure. Use distinct text; identical concurrent posts or clock skew can still mislead UI checks. If manual inspection is inconclusive, retain the records and escalate to the operator. Even if the tap itself failed, do not reset the ledger or automate a retry.
+
+### Calibration and limits
+
+For an authorized Waydroid device not yet connected, run adb connect with the verified Waydroid IP and :5555, then verify the device. Do not accept an unexpected pairing prompt. Use `chmod 0600 "$work/grant.json"` after creating the file. Empty or non-string IDs are invalid. Schema errors including unsupported text return invalid_request_or_grant.
+
+The sample's null button IDs mean **no identifier**, not a wildcard. The English label, enabled state and unique match must also agree. Use a verified profile matching your Android UI or stop. Use a new message distinct from visible labels. Only edit an unedited top-level post without attachments; a displayed anchor ending in " (edited)" is ambiguous and rejected. For the [reply and edit examples](../AGENTS.md#illustrations-not-permission), bind anchor_ts to thread_ts or ts respectively and compute a new digest for that envelope.
+
+**Channel mode can send real messages.** Only simulated tests cover this mode. Do not use it as a sandbox. It needs mode channel, a C or G channel ID, channel (name without #), anchor_author and the other profile fields above. If the anchor is someone else's, only replies are supported and witness plus witness_ts must identify a visible post of your own. Never test in a shared channel without explicit authorization.

@@ -2,7 +2,7 @@
 
 Send a self-DM, reply in a thread or edit a post through Slack's Android app on Waydroid. This local **stdio** MCP server uses an existing sign-in. It does not search Slack, read history on demand or use a Slack API token.
 
-**Experimental, unofficial, Linux only.** Tested on one English Slack UI. Some submissions needed a separate check. Channel support is simulated only. Not affiliated with Slack or Salesforce.
+**Experimental, unofficial, Linux only.** Tested on one English Slack UI. Some submissions needed a separate check. Channel mode can post real messages but has only been tested in simulation. Not affiliated with Slack or Salesforce.
 
 ## Try it without a phone, account or credentials
 
@@ -27,7 +27,7 @@ Copy [client.json](examples/client.json) into a client that supports `mcpServers
 | --- | --- | --- |
 | Check the real device | `slack_check_health` | No arguments. Reachable does not verify identity. |
 | Post or reply | `slack_send_message` | Plain text, optional parent timestamp and one HTML file. |
-| Edit | `slack_update_message` | Your own top-level plain-text post only. |
+| Edit | `slack_update_message` | Your own unedited top-level plain-text post only. |
 | Resolve uncertainty | `slack_reconcile_message` | Original arguments and grant. Never resubmits. |
 
 **No grant, no writes.** The sample configuration intentionally omits authorization. A trusted human must review each request outside the agent. A client with unrestricted shell or file access under the same user is not isolated by this design.

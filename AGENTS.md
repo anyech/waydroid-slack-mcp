@@ -24,14 +24,14 @@ Edit an existing post:
 {"name":"slack_update_message","arguments":{"channel_id":"D12345678","ts":"1700000000.123456","message":"Corrected text"}}
 ```
 
-Use plain text (1–5000 characters, not blank). No native mentions, email-like @word tokens, tabs, rich text or broadcast. Files are optional for sends only. No editing replies or attachments. Channels are experimental; never fall back from a reply to a channel post.
+Use plain text (1–5000 characters, not blank). No native mentions, email-like @word tokens, tabs, rich text or broadcast. Files are optional for sends only. No editing replies, previously edited posts or attachments. Use a unique message; matching visible labels can block submission. Channels are experimental; never fall back from a reply to a channel post.
 
 ### Decide from the result
 
 - **confirmed:** stop. Report UI confirmation, not a server receipt. If replayed, this is a cached result, not another send. Do not invent a timestamp or link.
 - **not_submitted:** this invocation did not submit. Stop and tell the operator the reason. A draft may exist. This says nothing about a previous call.
 - **reconcile_unavailable or an inconclusive reconciliation:** stop. Delivery remains unresolved. Ask the operator to check Slack manually. Never retry the write or loop on reconciliation.
-- **unknown, timeout, lost response or unreadable result:** never repeat the write. With the original operator grant still available, call `slack_reconcile_message` once with the **identical arguments**, changing only the tool name. It can navigate and overwrite the clipboard. If not confirmed, stop for manual verification. Never change grant IDs or delete state to retry.
+- **unknown, timeout, lost response or unreadable result:** never repeat the write. Wait for the original operation to finish. Ask the operator to restore the [required screen](docs/operator.md#before-reconciliation). With the original operator grant still available, call `slack_reconcile_message` once with the **identical arguments**, changing only the tool name. It can navigate and overwrite the clipboard. If not confirmed, stop for manual verification. Never change grant IDs or delete state to retry.
 
 ## Changing the repository
 
