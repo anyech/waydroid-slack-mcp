@@ -78,15 +78,13 @@ def execute(req, grant, root, state, ui):
                 return reject("approval_mismatch")
             pending = state / (token + ".pending")
             done = state / (token + ".done")
-            if pending.exists():
+            if pending.exists() or done.exists():
                 uncertain = True
-                if (
-                    pending.read_text() == fingerprint
-                    and done.exists()
-                    and done.read_text() == fingerprint
-                ):
+                if not pending.exists() or pending.read_text() != fingerprint:
+                    return reject("grant_id_conflict")
+                if done.exists() and done.read_text() == fingerprint:
                     return {"status": "confirmed", "replayed": True}
-                return {"status": "unknown", "reason": "reconcile_before_retry"}
+                return {"status": "unknown", "reason": "delivery_unverified"}
             if not ui.prepare(req, grant["profile"], files):
                 return reject("preflight_failed_check_draft")
             durable(pending, fingerprint)
@@ -98,16 +96,16 @@ def execute(req, grant, root, state, ui):
     except Exception:  # noqa: BLE001 — transport failures must never expose a draft or invite retry
         if not uncertain:
             return reject("preflight_failed_check_draft")
-    return {"status": "unknown", "reason": "reconcile_before_retry"}
+    return {"status": "unknown", "reason": "delivery_unverified"}
 
 
 def reconcile(req, grant, root, state, ui):
     """Read back one already-pending submission; never prepares or submits."""
 
     def reject(reason):
-        return {"status": "not_submitted", "reason": reason}
+        return {"status": "reconcile_unavailable", "reason": reason}
 
-    unknown = {"status": "unknown", "reason": "reconcile_before_retry"}
+    unknown = {"status": "unknown", "reason": "delivery_unverified"}
     if not grant:
         return reject("approval_required")
     try:
@@ -127,7 +125,7 @@ def reconcile(req, grant, root, state, ui):
             if not pending.exists():
                 return reject("no_pending_submission")
             if pending.read_text() != fingerprint:
-                return {"status": "unknown", "reason": "reconcile_not_applicable"}
+                return reject("grant_id_conflict")
             if done.exists():
                 if done.read_text() == fingerprint:
                     return {"status": "confirmed", "replayed": True}

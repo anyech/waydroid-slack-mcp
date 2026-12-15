@@ -79,6 +79,7 @@ async def test(root):
                 )
             if not i:
                 before = await c.call_tool("slack_reconcile_message", body)
+                assert before.structuredContent["status"] == "reconcile_unavailable"
                 assert before.structuredContent["reason"] == "no_pending_submission"
                 assert not (root / "taps").exists()
                 pending = await c.call_tool("slack_send_message", body)

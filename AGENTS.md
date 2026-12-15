@@ -30,6 +30,7 @@ Use plain text (1–5000 characters, not blank). No native mentions, email-like 
 
 - **confirmed:** stop. Report UI confirmation, not a server receipt. If replayed, this is a cached result, not another send. Do not invent a timestamp or link.
 - **not_submitted:** this invocation did not submit. Stop and tell the operator the reason. A draft may exist. This says nothing about a previous call.
+- **reconcile_unavailable or an inconclusive reconciliation:** stop. Delivery remains unresolved. Ask the operator to check Slack manually. Never retry the write or loop on reconciliation.
 - **unknown, timeout, lost response or unreadable result:** never repeat the write. With the original operator grant still available, call `slack_reconcile_message` once with the **identical arguments**, changing only the tool name. It can navigate and overwrite the clipboard. If not confirmed, stop for manual verification. Never change grant IDs or delete state to retry.
 
 ## Changing the repository

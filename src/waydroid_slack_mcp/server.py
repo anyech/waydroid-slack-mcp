@@ -87,8 +87,8 @@ schemas[CHECK] = schema(
 )
 schemas[CHECK]["oneOf"] = [schemas[SEND], schemas[EDIT]]
 descriptions = {
-    CHECK: "Verify an uncertain send or edit with its exact arguments and original grant. Never submits. May navigate and overwrite the Android clipboard. A failed check does not disprove delivery.",
-    HEALTH: "Check device, foreground Slack UI and lock state. Does not verify account, grant or delivery.",
+    CHECK: "Verify an uncertain send or edit with its exact arguments and original grant. Never submits. May navigate and overwrite the Android clipboard. If unknown or reconcile_unavailable, stop for manual verification. Never resend.",
+    HEALTH: "Check device, foreground Slack UI and lock state. Creates a local state directory and lock file. Does not verify account, grant or delivery.",
     SEND: "Send an approved plain-text self-DM or reply (thread_ts = parent timestamp). Optional files: one outbox HTML basename up to 8 MiB. Channels experimental. Do not retry on uncertainty.",
     EDIT: "Edit an approved own plain-text top-level post by ts. No attachments or replies. Do not retry on uncertainty.",
 }
@@ -138,6 +138,7 @@ def load_grant():
 
 
 def dispatch(name, args):
+    refusal = "reconcile_unavailable" if name == CHECK else "not_submitted"
     if name == HEALTH:
         try:
             if args:
@@ -166,13 +167,13 @@ def dispatch(name, args):
         IndexError,
         subprocess.SubprocessError,
     ):
-        return {"status": "not_submitted", "reason": "invalid_request_or_grant"}
+        return {"status": refusal, "reason": "invalid_request_or_grant"}
     if not grant:
-        return {"status": "not_submitted", "reason": "approval_required"}
+        return {"status": refusal, "reason": "approval_required"}
     profile = grant.get("profile") if isinstance(grant, dict) else None
     mode = profile.get("mode") if isinstance(profile, dict) else None
     if mode not in ("self_dm", "channel"):
-        return {"status": "not_submitted", "reason": "uncalibrated_target"}
+        return {"status": refusal, "reason": "uncalibrated_target"}
     ui = SelfDM() if mode == "self_dm" else Channel()
     action = reconcile if name == CHECK else execute
     return action(req, grant, OUTBOX, STATE, ui)

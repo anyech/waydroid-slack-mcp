@@ -87,3 +87,9 @@ class Onboarding(unittest.TestCase):
             set(metadata["project"]["dependencies"]),
             set((repo / "requirements.txt").read_text().splitlines()),
         )
+
+class Recovery(unittest.TestCase):
+    def test_check_without_grant_or_valid_arguments(self):
+        with patch.dict(os.environ, {"WAYDROID_SLACK_GRANT": ""}):
+            for args in [{}, {"channel_id": "D12345678", "message": "test"}]:
+                self.assertEqual(s.dispatch(s.CHECK, args)["status"], "reconcile_unavailable")

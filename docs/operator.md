@@ -25,7 +25,7 @@ From the repo root, prepare a private request outside Git. Replace the sample ID
 umask 077
 state="$HOME/.local/state/waydroid-slack-mcp"
 mkdir -p "$state/outbox"
-work=$(mktemp -d)
+work=$(mktemp -d "$state/approval.XXXXXXXX")
 cp examples/self-dm.json "$work/request.json"
 printf 'Edit %s/request.json before continuing.\n' "$work"
 ```
@@ -65,3 +65,14 @@ Use the displayed author without the trailing (you). Verify the account, workspa
 Restart the client. The following action **posts a real message**. Invoke the reviewed tool once with the exact arguments from your request. Check the result and the self-DM. Follow the [recovery rules](../AGENTS.md#decide-from-the-result) even if your client reports an error. Keep the original request, grant, ledger and files until resolved. After confirmation remove the grant from the active location and remove its env entry. Do not delete the replay ledger.
 
 If approval_required appears, check the server environment. For invalid_request_or_grant check the schema, path, owner, mode and JSON. For approval_mismatch verify the unchanged request and attachment. For preflight_failed_check_draft inspect the UI and any draft manually. None is a reason to automatically resubmit.
+
+## 5. When the result is uncertain
+
+Read structuredContent or the JSON text even on isError. Only reachable and confirmed are non-error results. A health check uses the local state directory and device.lock. It does not authorize a write.
+
+- **unknown / delivery_unverified** after a write, or no response: preserve the exact inputs. With the original grant, call slack_reconcile_message once. It can navigate and replace clipboard contents but cannot send.
+- **reconcile_unavailable**, another unknown or a failed check: stop. Inspect the intended conversation and thread manually. Compare author, text, attachments and message link. If unresolved, leave the operation blocked. Absence from the visible screen is not proof of non-delivery.
+- **no_pending_submission**: verify the original server user, state directory and grant ID. **reconcile_preflight_failed**: check the device lock and unchanged outbox. **grant_id_conflict**: a different operation or damaged record occupies this ID. Check the original approval and both intended targets manually. Do not issue a replacement grant to retry.
+- **not_submitted** concerns this write call only. For uncalibrated_target verify the profile mode; for plain_text_only check the [input limits](../AGENTS.md). Never treat a failed later call as evidence about an earlier one.
+
+The ledger lives in ~/.local/state/waydroid-slack-mcp. Each approval ID hashes to a filename. A .pending file is written before the tap and retained even after confirmation; .done records UI confirmation. Keep both. Use the same server user and persistent home directory across restarts. Changing ID, host or ledger defeats replay protection. Store unresolved grants outside temporary directories, in a private persistent directory. After manual confirmation retire the grant; manual checks do not rewrite the ledger.

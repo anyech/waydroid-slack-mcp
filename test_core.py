@@ -134,7 +134,7 @@ class Reconcile(Fixture):
         self.assertEqual(self.ui.calls, [("reconcile", {})])
 
     def test_no_pending_untouched(self):
-        self.assertEqual(self.rec()["status"], "not_submitted")
+        self.assertEqual(self.rec()["status"], "reconcile_unavailable")
         self.assertFalse(self.ui.calls)
 
     def test_not_found_unknown_then_retry_blocked(self):
@@ -147,18 +147,18 @@ class Reconcile(Fixture):
     def test_wrong_approval(self):
         self.pend()
         self.grant["id"] = "approval-999"
-        self.assertEqual(self.rec()["status"], "not_submitted")
+        self.assertEqual(self.rec()["status"], "reconcile_unavailable")
         self.assertFalse(self.ui.calls)
 
     def test_wrong_digest(self):
         self.pend()
         self.grant["digest"] = "0" * 64
-        self.assertEqual(self.rec()["status"], "not_submitted")
+        self.assertEqual(self.rec()["status"], "reconcile_unavailable")
         self.assertFalse(self.ui.calls)
 
     def test_pending_other_digest(self):
         self.pend("f" * 64)
-        self.assertEqual(self.rec()["status"], "unknown")
+        self.assertEqual(self.rec()["status"], "reconcile_unavailable")
         self.assertFalse(self.ui.calls)
 
     def test_already_done_no_device(self):
@@ -180,10 +180,10 @@ class Reconcile(Fixture):
     def test_no_write_actions_and_no_grant_and_lock(self):
         self.pend()
         self.grant_bak, self.grant = self.grant, None
-        self.assertEqual(self.rec()["status"], "not_submitted")
+        self.assertEqual(self.rec()["status"], "reconcile_unavailable")
         self.grant = self.grant_bak
         with locked(self.root):
-            self.assertEqual(self.rec()["status"], "not_submitted")
+            self.assertEqual(self.rec()["status"], "reconcile_unavailable")
         self.assertFalse(self.ui.calls)
         self.assertEqual(self.rec()["status"], "confirmed")
         self.assertNotIn("tap", self.ui.calls)
@@ -192,5 +192,11 @@ class Reconcile(Fixture):
     def test_text_validation(self):
         self.pend()
         self.req["text"] = "hi <@U123>"
-        self.assertEqual(self.rec()["status"], "not_submitted")
+        self.assertEqual(self.rec()["status"], "reconcile_unavailable")
+        self.assertFalse(self.ui.calls)
+
+    def test_conflicting_ledger_never_taps(self):
+        self.pend("f" * 64)
+        r = execute(self.req, self.grant, self.root, self.root, self.ui)
+        self.assertEqual(r["reason"], "grant_id_conflict")
         self.assertFalse(self.ui.calls)
