@@ -1,6 +1,6 @@
 import unittest
 
-from android import Android
+from waydroid_slack_mcp.android import Android
 
 
 def node(text, kind="TextView", **kwargs):

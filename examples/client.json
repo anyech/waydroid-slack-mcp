@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "waydroid-slack": {
+      "command": "uv",
+      "args": ["--directory", "/absolute/path/to/waydroid-slack-mcp", "run", "--locked", "waydroid-slack-mcp"]
+    }
+  }
+}

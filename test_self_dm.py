@@ -1,6 +1,6 @@
 import unittest
 
-from android import Android
+from waydroid_slack_mcp.android import Android
 
 
 class SelfTest(unittest.TestCase):
@@ -38,7 +38,7 @@ class SelfTest(unittest.TestCase):
     def test_keyboard(self):
         from unittest.mock import Mock
 
-        from android import SelfDM
+        from waydroid_slack_mcp.android import SelfDM
 
         a = SelfDM()
         a.adb = Mock(side_effect=["mInputShown=true", "mInputShown=false"])
@@ -47,7 +47,7 @@ class SelfTest(unittest.TestCase):
         a.back.assert_called_once()
 
     def test_chip(self):
-        from android import SelfDM
+        from waydroid_slack_mcp.android import SelfDM
 
         a = SelfDM()
         self.assertEqual(

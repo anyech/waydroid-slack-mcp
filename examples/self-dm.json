@@ -1,0 +1,7 @@
+{
+  "name": "slack_send_message",
+  "arguments": {
+    "channel_id": "D12345678",
+    "message": "First self-DM test"
+  }
+}

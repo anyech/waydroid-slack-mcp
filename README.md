@@ -1,51 +1,43 @@
 # Waydroid Slack MCP
 
-An unofficial local stdio MCP server for sending approved messages through the Slack Android app in Waydroid. It uses the existing UI session, not a Slack API token. It does not provide history or search. Not affiliated with Slack or Salesforce.
+Send a self-DM, reply in a thread or edit a post through Slack's Android app on Waydroid. This local **stdio** MCP server uses an existing sign-in. It does not search Slack, read history on demand or use a Slack API token.
 
-**Experimental.** Tests on one English UI covered a self-DM post, a plain-text edit and a threaded multilingual reply with an HTML file. Some results needed reconciliation. Channels have simulated tests only. No native mentions, rich text or reply edits. UI changes can break verification.
+**Experimental, unofficial, Linux only.** Tested on one English Slack UI. Some submissions needed a separate check. Channel support is simulated only. Not affiliated with Slack or Salesforce.
 
-## Setup
+## Try it without a phone, account or credentials
 
-Use only where authorized. Keep device and organization controls enabled. Do not expose ADB or this process to untrusted clients.
-
-1. On Linux, start Waydroid with Android awake and unlocked and Slack signed in. Verify adb devices shows the authorized Waydroid IP on port 5555.
-2. Install [MobileCLI](https://www.npmjs.com/package/mobilecli) separately (tested with 1.0.27). Put mobilecli on PATH or set MOBILECLI_BIN to its absolute path. Use one device controller at a time.
-3. From this directory with Python 3.12:
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and Git. In a Linux terminal:
 
 ```sh
-python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install -r requirements.txt
-python -B -m unittest
-python -B acceptance.py
+git clone https://github.com/anyech/waydroid-slack-mcp.git
+cd waydroid-slack-mcp
+uv sync --locked
+uv run --locked waydroid-slack-mcp --check
 ```
 
-These tests simulate the device. Configure a trusted MCP client to run the absolute path to .venv/bin/python with the absolute path to server.py as its argument. Start without a grant. Call slack_check_health with an empty object. Reachability does not prove login or identity.
+Look for **four tools**, `"write":"approval_required"` and `"device":"not_checked"` (spacing may differ). The check starts a real MCP client and server with grants disabled. **A denied write is success.** No Android interaction. The first run downloads dependencies; uv manages Python and the environment.
 
-## Self-DM workflow
+Already in the checkout? For a disposable installation, run `uvx --from . waydroid-slack-mcp --check`. This builds the local package and resolves dependencies independently. Prefer the locked commands above for reproducibility. No PyPI release is required.
 
-Open your self-DM first. Keep a plain-text anchor post with its author visible and the self-DM accessible from the home list. Use the conversation ID, not a user ID.
+## Connect a client
 
-```json
-{"name":"slack_send_message","arguments":{"channel_id":"D12345678","message":"Hello from a test device"}}
-```
+Copy [client.json](examples/client.json) into a client that supports `mcpServers`. **Merge** the server entry; keep existing servers. Replace the directory with the output of `pwd` from the checkout. If the client cannot find uv, use the absolute path from `command -v uv`. Restart the client. It should list four tools. Starting the server without flags waits for MCP input; it is not a chat prompt.
 
-For replies add thread_ts as a string. Optional files accepts one HTML basename (8 MiB maximum) from ~/.local/state/waydroid-slack-mcp/outbox/. For slack_update_message supply channel_id, ts and message. Edit only your own plain-text top-level posts without files.
+| Goal | Tool | What to expect |
+| --- | --- | --- |
+| Check the real device | `slack_check_health` | No arguments. Reachable does not verify identity. |
+| Post or reply | `slack_send_message` | Plain text, optional parent timestamp and one HTML file. |
+| Edit | `slack_update_message` | Your own top-level plain-text post only. |
+| Resolve uncertainty | `slack_reconcile_message` | Original arguments and grant. Never resubmits. |
 
-A trusted operator must verify the exact destination, text and files. Run python server.py --digest with the request JSON on stdin. This computes a digest, not permission. Outside the checkout prepare a private file (mode 0600, private parent) with this shape. Replace all sample values. Use the author without the self marker and the anchor as displayed. For edits and replies use the target post as the anchor.
+**No grant, no writes.** The sample configuration intentionally omits authorization. A trusted human must review each request outside the agent. A client with unrestricted shell or file access under the same user is not isolated by this design.
 
-```json
-{"id":"one-time-example-0001","digest":"replace-with-request-digest","profile":{"mode":"self_dm","host":"example.slack.com","channel_id":"D12345678","author":"Example Person","anchor":"Example anchor","anchor_ts":"1700000000.123456","ids":{"editor":"com.Slack:id/message_input_field","add":null,"send":null,"save":null}}}
-```
+- **Operator:** [Prepare the device and authorize one self-DM](docs/operator.md).
+- **Agent:** [Tool inputs, examples and recovery rules](AGENTS.md).
+- **Contributor:** `uv run --locked python -m unittest` then `uv run --locked python acceptance.py`. Both simulate Android. The second checks recovery across two processes with one simulated submission.
 
-Set WAYDROID_SLACK_GRANT in the server environment to the absolute file path. Use one unique ID per approved action. Remove the active grant after use. Never let a calling model write grants. This does not isolate processes running as the same OS user.
+If a call times out or returns `unknown`, **do not send again**. Keep the original files and grant for reconciliation. UI evidence is not a server receipt.
 
-- not_submitted: no submit tap. Inspect drafts before continuing.
-- unknown: never resend or issue a new grant. Retain the original grant, state and files. Call slack_reconcile_message with the original arguments to check without submitting.
-- confirmed: UI evidence, not a server receipt. Replayed results come from local state.
+## Privacy and license
 
-The adapter can overwrite the Android clipboard, leave drafts or downloads and expose text in local process arguments. Do not send secrets. Keep real messages, grants and device data out of public reports.
-
-## License
-
-Apache-2.0. External tools and the Slack app are not bundled. Their own licenses and terms apply.
+Use only where authorized. The adapter can overwrite the Android clipboard, leave drafts or downloads and expose text in process arguments. Do not send secrets or publish real UI data, links, grants or logs. [Apache-2.0](LICENSE) covers this project, not external software.

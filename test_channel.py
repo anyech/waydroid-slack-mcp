@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import Mock
 
-from android import Channel, SelfDM
+from waydroid_slack_mcp.android import Channel, SelfDM
 
 
 def n(key, text="", children=None):

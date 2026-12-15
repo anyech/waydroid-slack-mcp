@@ -11,7 +11,7 @@ from mcp.client.stdio import stdio_client
 
 
 def backend(root):
-    import server
+    from waydroid_slack_mcp import server
 
     class Device:
         def prepare(self, req, p, files):
@@ -40,7 +40,7 @@ def backend(root):
 
 
 async def test(root):
-    from core import digest
+    from waydroid_slack_mcp.core import digest
 
     body = {
         "channel_id": "C12345678",

@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from core import digest, execute, locked, reconcile
+from waydroid_slack_mcp.core import digest, execute, locked, reconcile
 
 
 class Fake:
