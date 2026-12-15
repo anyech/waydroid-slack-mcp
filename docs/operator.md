@@ -64,7 +64,7 @@ Use the displayed author without the trailing (you). Verify the account, workspa
 
 Restart the client. The following action **posts a real message**. Invoke the reviewed tool once with the exact arguments from your request. Check the result and the self-DM. Follow the [recovery rules](../AGENTS.md#decide-from-the-result) even if your client reports an error. Keep the original request, grant, ledger and files until resolved. After confirmation remove the grant from the active location and remove its env entry. Do not delete the replay ledger.
 
-If approval_required appears, check the server environment. For invalid_request_or_grant check the schema, path, owner, mode and JSON. For approval_mismatch verify the unchanged request and attachment. For preflight_failed_check_draft inspect the UI and any draft manually. None is a reason to automatically resubmit.
+If approval_required appears, check the server environment. For invalid_request_or_grant check the schema, path, owner, mode and JSON. For approval_mismatch verify the unchanged request and attachment. For device_lock_unavailable check other controllers and state directory permissions. For attachment_unavailable check the outbox file, name, size and permissions. For preflight_failed_check_draft inspect the UI and any draft manually. None is a reason to automatically resubmit.
 
 ## 5. When the result is uncertain
 

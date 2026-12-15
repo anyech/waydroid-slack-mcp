@@ -174,3 +174,20 @@ class ChannelTests(unittest.TestCase):
         a.readback = lambda: True
         self.assertTrue(a.reconcile(a.req, a.p))
         self.assertEqual(events, ["hide", "back"])
+
+    def test_edit_requires_clean_delivery_row(self):
+        a = self.a
+        a.req = {"ts": a.p["anchor_ts"], "text": "new", "files": []}
+        a.link = Mock(return_value=a.req["ts"])
+        a.field = Mock(return_value={"text": ""})
+        a.cleanup = Mock()
+        parts = [n("name", "Me"), n("msg_text", "new (edited)")]
+        a.view = Mock(return_value=[n("messages_list", children=[
+            n("message_layout", children=parts)
+        ])])
+        self.assertTrue(a.readback())
+        for status in ("Sending", "Failed", "Retry", "Pending"):
+            parts.append(n("status", status))
+            with self.assertRaises(ValueError):
+                a.readback()
+            parts.pop()

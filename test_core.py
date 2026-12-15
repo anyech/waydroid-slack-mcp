@@ -215,3 +215,13 @@ class Reconcile(Fixture):
         self.assertEqual(self.rec()["reason"], "invalid_request_or_grant")
         self.assertEqual(self.call(), "not_submitted")
         self.assertFalse(self.ui.calls)
+
+    def test_preflight_reasons(self):
+        def reason():
+            return execute(self.req, self.grant, self.root, self.root, self.ui)["reason"]
+
+        with locked(self.root):
+            self.assertEqual(reason(), "device_lock_unavailable")
+        (self.root / "a.html").unlink()
+        self.assertEqual(reason(), "attachment_unavailable")
+        self.assertFalse(self.ui.calls)

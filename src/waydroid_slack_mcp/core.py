@@ -64,8 +64,10 @@ def execute(req, grant, root, state, ui):
     if not grant:
         return reject("approval_required")
     uncertain = False
+    acquired = False
     try:
         with locked(state):
+            acquired = True
             if not isinstance(grant.get("id"), str) or not grant["id"].strip():
                 return reject("invalid_request_or_grant")
             token = sha(grant["id"].encode())
@@ -74,7 +76,10 @@ def execute(req, grant, root, state, ui):
                 or re.search(r"[\x00-\x09\x0b-\x1f]|<[@!#]|@\w", req["text"])
             ):
                 return reject("plain_text_only")
-            files = attachments(root, req.get("files", []))
+            try:
+                files = attachments(root, req.get("files", []))
+            except (OSError, ValueError):
+                return reject("attachment_unavailable")
             fingerprint = digest(req, files)
             if fingerprint != grant["digest"]:
                 return reject("approval_mismatch")
@@ -97,6 +102,8 @@ def execute(req, grant, root, state, ui):
                 durable(done, fingerprint)
                 return {"status": "confirmed", "evidence": "native_ui"}
     except Exception:  # noqa: BLE001 — transport failures must never expose a draft or invite retry
+        if not acquired:
+            return reject("device_lock_unavailable")
         if not uncertain:
             return reject("preflight_failed_check_draft")
     return {"status": "unknown", "reason": "delivery_unverified"}

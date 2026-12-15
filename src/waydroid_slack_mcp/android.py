@@ -664,14 +664,15 @@ class SelfDM(Android):
         self.ready()
         return True
 
-    def delivered(self, nodes):
+    def delivered(self, nodes, expected=None):
+        expected = self.req["text"] if expected is None else expected
         row = one(
             n
             for n in nodes
             if n.get("identifier") == "com.Slack:id/message_layout"
             and any(
                 x.get("identifier") == "com.Slack:id/msg_text"
-                and label(x) == self.req["text"]
+                and label(x) == expected
                 for x in walk([n])
             )
         )
@@ -732,7 +733,7 @@ class SelfDM(Android):
                 require(ts == self.req["ts"])
             else:
                 self.fresh(ts)
-                self.delivered(walk([control(u, "messages_list")]))
+            self.delivered(walk([control(u, "messages_list")]), text)
         self.cleanup()
         return True
 
