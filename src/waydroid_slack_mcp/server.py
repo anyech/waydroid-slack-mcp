@@ -82,10 +82,10 @@ schemas = {
         ["channel_id", "message", "ts"],
     ),
 }
+# Clients require an object root. Validate the exact original operation below.
 schemas[CHECK] = schema(
     {**schemas[SEND]["properties"], "ts": TS}, ["channel_id", "message"]
 )
-schemas[CHECK]["oneOf"] = [schemas[SEND], schemas[EDIT]]
 descriptions = {
     CHECK: "Verify an uncertain send or edit with its exact arguments and original grant. Never submits. May navigate and overwrite the Android clipboard. If unknown or reconcile_unavailable, stop for manual verification. Never resend.",
     HEALTH: "Check device, foreground Slack UI and lock state. Creates a local state directory and lock file. Does not verify account, grant or delivery.",
@@ -113,6 +113,8 @@ async def tools():
 
 
 def normalize(name, args):
+    if name == CHECK and isinstance(args, dict):
+        name = EDIT if "ts" in args else SEND
     if name not in schemas or not Draft202012Validator(schemas[name]).is_valid(args):
         raise ValueError("unsupported")
     return {
