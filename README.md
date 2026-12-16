@@ -41,3 +41,22 @@ If a call times out or returns `unknown`, **do not send again**. Keep the origin
 ## Privacy and license
 
 Use only where authorized. The adapter can overwrite the Android clipboard, leave drafts or downloads and expose text in process arguments. Do not send secrets or publish real UI data, links, grants or logs. [Apache-2.0](LICENSE) covers this project, not external software.
+
+## Check the host before pairing
+
+From a source checkout:
+
+```sh
+uv run --locked waydroid-slack-mcp --doctor
+uv run --locked waydroid-slack-mcp --client-config
+```
+
+The first command reports missing binaries without touching Android. An empty list does not verify login or a device. The second prints a client entry with an absolute project directory, no grant and no credentials. Review it before merging it into your client configuration.
+
+uv installs Python and the server dependencies. The host still provides Waydroid, Android Slack, ADB and MobileCLI. Set `MOBILECLI_BIN` to a trusted native executable to skip Node at runtime. With a matching npm installation on PATH the server recognizes the Linux platform binary next to the launcher.
+
+`--print-units` prints experimental Weston and Waydroid user-service templates as JSON. It does not install or start them. Never start a second session against live Android data. Headless sign-in and recovery are not qualified.
+
+## Next: independent reads and search
+
+Planned, not enabled: opt-in channel and thread reads, message search and user lookup, without a separate enterprise connector. Keep read access explicit and separate from posting grants. Test pagination, consent, redaction and partial results before enabling these tools.

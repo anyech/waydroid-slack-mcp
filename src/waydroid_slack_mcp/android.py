@@ -10,9 +10,10 @@ import time
 from pathlib import Path
 
 from .core import sha
+from .runtime_support import mobilecli
 
 SLACK = "com.Slack"
-CLI = os.environ.get("MOBILECLI_BIN", "mobilecli")
+CLI = mobilecli()
 
 
 def require(ok):

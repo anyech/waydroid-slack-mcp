@@ -15,6 +15,7 @@ from mcp import types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 
+from .runtime_support import doctor, units
 from .android import Android, Channel, SelfDM
 from .core import attachments, digest, execute, locked, reconcile
 
@@ -243,7 +244,52 @@ def main():
         action="store_true",
         help="Digest a send/edit envelope on stdin; never approves or sends",
     )
+    mode.add_argument(
+        "--doctor",
+        action="store_true",
+        help="Check host executables without starting Android",
+    )
+    mode.add_argument(
+        "--print-units",
+        action="store_true",
+        help="Print optional systemd user service templates; do not install",
+    )
+    mode.add_argument(
+        "--client-config",
+        action="store_true",
+        help="Print a grant-free client configuration for a source checkout",
+    )
     args = parser.parse_args()
+    if args.doctor:
+        print(json.dumps(doctor()))
+        return
+    if args.print_units:
+        print(json.dumps(units()))
+        return
+    if args.client_config:
+        root = Path(__file__).resolve().parents[2]
+        if not (root / "uv.lock").is_file() or not (root / "pyproject.toml").is_file():
+            parser.error("Run --client-config from a uv source checkout, not a wheel.")
+        print(
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "waydroid-slack": {
+                            "command": "uv",
+                            "args": [
+                                "--directory",
+                                str(root),
+                                "run",
+                                "--locked",
+                                "waydroid-slack-mcp",
+                            ],
+                        }
+                    }
+                },
+                indent=2,
+            )
+        )
+        return
     if args.check:
         asyncio.run(asyncio.wait_for(check(), timeout=20))
     elif args.digest:
