@@ -1,0 +1,374 @@
+import tempfile
+import unittest
+from pathlib import Path
+from typing import ClassVar
+from unittest.mock import patch
+
+from test_core import Fixture
+from waydroid_slack_mcp import server
+from waydroid_slack_mcp.core import execute, locked
+
+
+class Receipts(Fixture):
+    def send(self):
+        return execute(self.req, self.grant, self.root, self.root, self.ui)
+
+    def test_unavailable(self):
+        with patch.object(server, "load_grant", return_value=None):
+            result = server.dispatch(
+                server.CHECK, {"channel_id": "C12345678", "message": "check"}
+            )
+            self.assertEqual(result["status"], "reconcile_unavailable")
+
+    def test_busy(self):
+        with locked(self.root):
+            self.assertEqual(self.send()["reason"], "device_busy")
+
+    def test_expired(self):
+        self.grant["expires_at"] = 1
+        self.assertEqual(self.send()["reason"], "approval_expired")
+        self.assertFalse(self.ui.calls)
+
+    def test_receipt(self):
+        self.ui.receipt = {
+            "message_ts": "1700000001.000001",
+            "permalink": "https://test.slack.com/archives/C12345678/p1700000001000001",
+        }
+        for _ in range(2):
+            self.assertEqual(self.send()["permalink"], self.ui.receipt["permalink"])
+        self.assertEqual(self.ui.calls.count("tap"), 1)
+
+
+from unittest.mock import Mock
+
+from waydroid_slack_mcp.android import Channel
+
+
+class Wake(unittest.TestCase):
+    def setUp(self):
+        self.a = a = Channel()
+        a.req = {"channel_id": "C12345678"}
+        a.p = {"team": "T12345678", "channel_id": "C12345678", "auto_open": True}
+        a.foreground = Mock(return_value="com.android.launcher3")
+        a.adb = Mock()
+        a.unlocked = Mock()
+        a.view = Mock(return_value=[])
+        a.header = Mock()
+        a.empty = Mock()
+
+    def test_bring_forward(self):
+        self.a.ensure_target()
+        self.assertIn("team=T12345678&id=C12345678", self.a.adb.call_args.args[1])
+        self.a.header.assert_called()
+
+    def test_no_auth_or_other_app(self):
+        for app in (
+            "com.android.permissioncontroller",
+            "com.android.systemui",
+            "com.example.editor",
+        ):
+            self.a.foreground.return_value = app
+            with self.assertRaises(ValueError):
+                self.a.ensure_target()
+        self.a.adb.assert_not_called()
+
+    def test_preserve_draft(self):
+        self.a.foreground.return_value = "com.Slack"
+        self.a.empty.side_effect = ValueError()
+        with self.assertRaises(ValueError):
+            self.a.ensure_target()
+        self.a.adb.assert_not_called()
+
+    def test_no_implicit_navigation(self):
+        self.a.p.pop("auto_open")
+        self.a.ensure_target()
+        self.a.adb.assert_not_called()
+
+    def test_health_background(self):
+        self.a.connect = Mock()
+        result = self.a.health()
+        self.assertEqual(result["reason"], "slack_background")
+        self.a.adb.assert_not_called()
+
+
+class Bootstrap(unittest.TestCase):
+    def test_offline_doctor(self):
+        from waydroid_slack_mcp import runtime_support as rt
+
+        with patch("shutil.which", return_value=None), patch("subprocess.run") as run:
+            self.assertIn("waydroid", rt.doctor()["missing"])
+            run.assert_not_called()
+
+    def test_units(self):
+        from waydroid_slack_mcp import runtime_support as rt
+
+        units = rt.units()
+        self.assertIn("--backend=headless", units["slack-mcp-display.service"])
+        self.assertIn("WAYLAND_DISPLAY=wayland-mcp", units["slack-mcp-session.service"])
+        self.assertNotIn("sudo", "".join(units.values()))
+
+    def test_active_session_not_replaced(self):
+        from waydroid_slack_mcp import runtime_support as rt
+
+        run = Mock(return_value="Session: RUNNING")
+        rt.ensure_session(run)
+        run.assert_called_once_with("waydroid", "status")
+
+
+class Timing(Fixture):
+    def test_timings(self):
+        result = execute(self.req, self.grant, self.root, self.root, self.ui)
+        self.assertEqual(set(result["timing_ms"]), {"prepare", "submit", "verify"})
+
+    @patch("time.sleep")
+    def test_overlay(self, sleep):
+        a = Channel()
+        a.adb = Mock(
+            side_effect=[
+                "Window #0 ClipboardOverlay",
+                "Window #0 com.Slack",
+                "Window #0 com.Slack",
+            ]
+        )
+        a.wait_clipboard()
+        self.assertLess(sum(x.args[0] for x in sleep.call_args_list), 2)
+        a.adb = Mock(return_value="Window #0 clipboardoverlay")
+        with self.assertRaises(ValueError):
+            a.wait_clipboard()
+
+
+class Extras(unittest.TestCase):
+    base: ClassVar = {"channel_id": "C12345678", "message": "review"}
+    url = "https://test.slack.com/archives/C12345678/p1700000000000001"
+
+    def test_permalink(self):
+        args = self.base | {"permalink": self.url}
+        self.assertEqual(
+            server.normalize(server.SEND, args)["thread_ts"], "1700000000.000001"
+        )
+        self.assertEqual(
+            server.normalize(server.EDIT, self.base | {"edit_permalink": self.url})[
+                "ts"
+            ],
+            "1700000000.000001",
+        )
+        for bad in (
+            self.url.replace("C1", "C2"),
+            self.url + "?thread_ts=123",
+            self.url.replace(".slack.com", ".slack.com.invalid"),
+        ):
+            with self.assertRaises(ValueError):
+                server.normalize(server.SEND, self.base | {"permalink": bad})
+
+    def test_multi(self):
+        from waydroid_slack_mcp.core import attachments
+
+        files = ["one.pdf", "two.md", "three.txt", "four.png"]
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in files:
+                (Path(tmp) / name).write_bytes(b"test")
+            self.assertEqual(list(attachments(Path(tmp), files)), files)
+            self.assertEqual(
+                server.normalize(server.SEND, self.base | {"files": files})["files"],
+                files,
+            )
+            with self.assertRaises(ValueError):
+                server.normalize(server.SEND, self.base | {"files": files[:1] * 2})
+        self.assertEqual(
+            Channel().chips(
+                [{"text": "File, one.pdf, pdf"}, {"text": "Remove one.pdf"}]
+            ),
+            ["one.pdf"],
+        )
+
+
+class Actions(unittest.TestCase):
+    def test_expiry_at_tap(self):
+        a = Channel()
+        a.ready = Mock(return_value={"ref": "a"})
+        a.tap = Mock()
+        a.deadline = 1
+        with self.assertRaises(ValueError):
+            a.submit()
+        a.tap.assert_not_called()
+
+    def test_rich_edit(self):
+        args = {
+            "channel_id": "C12345678",
+            "ts": "1700000000.000001",
+            "message": "<https://example.org|Example>",
+            "native": True,
+        }
+        self.assertEqual(
+            server.normalize(server.EDIT, args), server.normalize(server.CHECK, args)
+        )
+        with self.assertRaises(ValueError):
+            server.normalize(server.EDIT, args | {"files": ["a.html"]})
+
+    def test_reaction(self):
+        args = {"channel_id": "C12345678", "ts": "1700000000.000001", "emoji": "thanks"}
+        req = server.normalize("slack_add_reaction", args)
+        self.assertEqual(req, server.normalize(server.CHECK, args))
+        a = Channel()
+        a.req = req
+        a.size = (780, 838)
+        row = {
+            "text": "thanks emoji, 2 reactions",
+            "rect": {"x": 20, "y": 20, "width": 24, "height": 28},
+            "clickable": True,
+            "selected": False,
+        }
+        self.assertEqual(a.reaction_chip(row, False), row)
+        for bad in (
+            row | {"selected": True},
+            row | {"selected": None},
+            row | {"text": "other emoji, 2 reactions"},
+        ):
+            with self.assertRaises(ValueError):
+                a.reaction_chip(bad, False)
+
+
+class ComposeEdit(unittest.TestCase):
+    def test_compose_edit(self):
+        a = Channel()
+        a.req = server.normalize(
+            server.EDIT,
+            {
+                "channel_id": "C12345678",
+                "ts": "1700000000.000001",
+                "message": "<https://example.org|Example>",
+                "native": True,
+            },
+        )
+        a.p = {"replace_plain": True}
+        a.editor = Mock(return_value={"focused": True})
+        a.view = Mock(return_value=[])
+        a.insert_link = Mock()
+        a.delete_space = Mock()
+        a.compose()
+        a.insert_link.assert_called_once_with(
+            "Example", "https://example.org", "Example "
+        )
+        a.p = {}
+        with self.assertRaises(ValueError):
+            a.compose()
+
+
+class History(unittest.TestCase):
+    def test_history_is_not_a_draft(self):
+        from waydroid_slack_mcp.android import walk
+
+        history = {
+            "identifier": "com.Slack:id/message_layout",
+            "children": [
+                {
+                    "identifier": "com.Slack:id/file_preview_view",
+                    "text": "File, previous.html, html",
+                }
+            ],
+        }
+        u = list(walk([history]))
+        self.assertEqual(Channel().chips(u), [])
+        self.assertEqual(
+            Channel().chips(
+                u + [{"text": "File, new.pdf, pdf"}, {"text": "Remove new.pdf"}]
+            ),
+            ["new.pdf"],
+        )
+
+
+class Cold(unittest.TestCase):
+    @patch("time.sleep")
+    def test_boot(self, sleep):
+        a = Channel()
+        a.serial = "192.168.1.2:5555"
+        a.adb = Mock(side_effect=["0", "1"])
+        with patch(
+            "waydroid_slack_mcp.android.command",
+            side_effect=[
+                a.serial + "\toffline",
+                a.serial + "\tdevice",
+                a.serial + "\tdevice",
+            ],
+        ):
+            a.await_boot()
+        self.assertEqual(a.adb.call_count, 2)
+        with patch(
+            "waydroid_slack_mcp.android.command",
+            return_value=a.serial + "\tunauthorized",
+        ) as cmd:
+            with self.assertRaises(ValueError):
+                a.await_boot()
+            cmd.assert_called_once()
+
+
+class Pager(unittest.TestCase):
+    def test_hidden_destination_only(self):
+        a = Channel()
+        a.p = {"channel": "my_test"}
+        a.size = (780, 838)
+        a.adb = Mock()
+        a.foreground = Mock(return_value="com.Slack")
+        a.unlocked = Mock()
+        nodes = [
+            {
+                "identifier": "com.Slack:id/view_pager",
+                "rect": {"width": 780, "height": 838},
+            },
+            {"identifier": "com.Slack:id/home_index_nav_home_shroud"},
+            {"text": "my_\u200btest", "rect": {"x": 888, "y": 42}},
+        ]
+        self.assertFalse(a.reveal_target(nodes[:-1]))
+        a.adb.assert_not_called()
+        self.assertTrue(a.reveal_target(nodes))
+        a.adb.assert_called_once()
+
+
+class FirstReaction(unittest.TestCase):
+    def test_quick(self):
+        a = Channel()
+        a.req = {"emoji": "white_check_mark"}
+        a.p = {
+            "first_reaction": True,
+            "private": True,
+            "author": "Me",
+            "anchor_author": "Me",
+        }
+        a.size = (780, 838)
+        row = {"children": []}
+        bar = {
+            "identifier": "com.Slack:id/toolbar_compose",
+            "children": [{"text": "1 member • 3 tabs"}],
+        }
+        a.allow_first([bar], row)
+        with self.assertRaises(ValueError):
+            a.allow_first([bar], {"children": [{"text": "eyes emoji, 1 reaction"}]})
+        bar["children"][0]["text"] = "2 members • 3 tabs"
+        with self.assertRaises(ValueError):
+            a.allow_first([bar], row)
+
+
+class Split(unittest.TestCase):
+    def test_unique(self):
+        from test_channel import n
+
+        a = Channel()
+        a.req = {"files": ["a.txt", "b.txt"], "text": "body"}
+        row = n(
+            "message_layout",
+            children=[n("msg_text", "body"), n("snippet_preview_view")],
+        )
+        second = n("message_layout", children=[n("snippet_preview_view")])
+        info = n("msg_details_footer_thread_info_label", "1 reply")
+        rs = n(
+            "replies_list",
+            children=[n("message_details_layout", children=[info]), row, second],
+        )
+        self.assertEqual(a.single_reply_rows(rs), [row, second])
+        info["text"] = "2 replies"
+        with self.assertRaises(ValueError):
+            a.single_reply_rows(rs)
+        info["text"] = "1 reply"
+        second["children"].append(n("msg_text", "unrelated"))
+        with self.assertRaises(ValueError):
+            a.single_reply_rows(rs)

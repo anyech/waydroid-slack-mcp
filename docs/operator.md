@@ -34,7 +34,7 @@ printf 'Edit %s/request.json before continuing.\n' "$work"
 uv run --locked waydroid-slack-mcp --digest < "$work/request.json"
 ```
 
-This prints a digest, not an approval. It binds the normalized request and file bytes, **not the UI profile**. Review the profile separately. For an attachment, first put one nonempty regular HTML file of at most 8 MiB in the outbox. Use a simple basename such as report.html. No symlinks.
+This prints a digest, not an approval. It binds the normalized request and file bytes, **not the UI profile**. Review the profile separately. For an attachment, first put up to four distinct nonempty regular files (html, txt, md, png, pdf) of at most 8 MiB each in the outbox. Use a simple basename such as report.html. No symlinks.
 
 Create a new file at `$work/grant.json` with mode 0600. Replace every example value except mode and ids. Generate a fresh unique id for each distinct approval, e.g. with `uuidgen`. Never make a new grant for an uncertain submission.
 
@@ -64,13 +64,13 @@ Use the displayed author without the trailing (you). Verify the account, workspa
 
 Restart the client. The following action **posts a real message**. Invoke the reviewed tool once with the exact arguments from your request. Check the result and the self-DM. Follow the [recovery rules](../AGENTS.md#decide-from-the-result) even if your client reports an error. Keep the original request, grant, ledger and files until resolved. After confirmation remove the grant from the active location and remove its env entry. Do not delete the replay ledger.
 
-If approval_required appears, check the server environment. For invalid_request_or_grant check the schema, path, owner, mode and JSON. For approval_mismatch verify the unchanged request and attachment. For device_lock_unavailable check other controllers and state directory permissions. For attachment_unavailable check the outbox file, name, size and permissions. For preflight_failed_check_draft inspect the UI and any draft manually. None is a reason to automatically resubmit.
+If approval_required appears, check the server environment. For invalid_request_or_grant check the schema, path, owner, mode and JSON. For approval_mismatch verify the unchanged request and attachment. For device_busy check other controllers and state directory permissions. For attachment_unavailable check the outbox file, name, size and permissions. For preflight_failed_check_draft inspect the UI and any draft manually. None is a reason to automatically resubmit.
 
 ## 5. When the result is uncertain
 
-Read structuredContent or the JSON text even on isError. Only reachable and confirmed are non-error results. A health check uses the local state directory and device.lock. It does not authorize a write.
+Read structuredContent or the JSON text even on isError. Only ok (screen reads), reachable and confirmed are non-error results. A health check uses the local state directory and device.lock. It does not authorize a write.
 
-- **unknown / delivery_unverified** after a write, or no response: preserve the exact inputs. With the original grant, call slack_reconcile_message once. It can navigate and replace clipboard contents but cannot send.
+- **unknown / reconcile_before_retry** after a write, or no response: preserve the exact inputs. With the original grant, call slack_reconcile_message once. It can navigate and replace clipboard contents but cannot send.
 - **reconcile_unavailable**, another unknown or a failed check: stop. Inspect the intended conversation and thread manually. Compare author, text, attachments and message link. If unresolved, leave the operation blocked. Absence from the visible screen is not proof of non-delivery.
 - **no_pending_submission**: verify the original server user, state directory and grant ID. **reconcile_preflight_failed**: check the device lock and unchanged outbox. **grant_id_conflict**: a different operation or damaged record occupies this ID. Check the original approval and both intended targets manually. Do not issue a replacement grant to retry.
 - **not_submitted** concerns this write call only. For uncalibrated_target verify the profile mode; for plain_text_only check the [input limits](../AGENTS.md). Never treat a failed later call as evidence about an earlier one.
@@ -89,4 +89,6 @@ For an authorized Waydroid device not yet connected, run adb connect with the ve
 
 The sample's null button IDs mean **no identifier**, not a wildcard. The English label, enabled state and unique match must also agree. Use a verified profile matching your Android UI or stop. Use a new message distinct from visible labels. Only edit an unedited top-level post without attachments; a displayed anchor ending in " (edited)" is ambiguous and rejected. For the [reply and edit examples](../AGENTS.md#illustrations-not-permission), bind anchor_ts to thread_ts or ts respectively and compute a new digest for that envelope.
 
-**Channel mode can send real messages.** Only simulated tests cover this mode. Do not use it as a sandbox. It needs mode channel, a C or G channel ID, channel (name without #), anchor_author and the other profile fields above. If the anchor is someone else's, only replies are supported and witness plus witness_ts must identify a visible post of your own. Never test in a shared channel without explicit authorization.
+**Channel mode can send real messages.** This package is tested with simulated screens. Do not use it as a sandbox. It needs mode channel, a C or G channel ID, channel (name without #), anchor_author and the other profile fields above. If the anchor is someone else's, only replies are supported and witness plus witness_ts must identify a visible post of your own. Never test in a shared channel without explicit authorization.
+
+An optional grant expires_at is a Unix timestamp in whole seconds. Expiry blocks new submissions, not recovery. Protect .receipt files: they can contain private message permalinks.

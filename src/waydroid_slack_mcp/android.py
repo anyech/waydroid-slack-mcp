@@ -10,10 +10,13 @@ import time
 from pathlib import Path
 
 from .core import sha
-from .runtime_support import mobilecli
+from .native_format import NativeComposer
+from .runtime_support import ensure_session, mobilecli
 
 SLACK = "com.Slack"
-CLI = mobilecli()
+DEFAULT_CLI = "mobilecli"
+
+CLI = mobilecli(DEFAULT_CLI)
 
 
 def require(ok):
@@ -51,11 +54,51 @@ def command(*args, env=None):
 class Android:
     channel_pattern = r"D[A-Z0-9]{7,}"
 
-    def connect(self):
+    def await_boot(self):
+        self.issue = "android_starting"
+        for _ in range(40):
+            rows = command("adb", "devices").splitlines()
+            states = [r.split()[1] for r in rows if r.startswith(self.serial + "\t")]
+            require(states in ([], ["offline"], ["device"]))
+            if (
+                states == ["device"]
+                and self.adb("shell", "getprop sys.boot_completed").strip() == "1"
+            ):
+                self.issue = None
+                return
+            time.sleep(0.5)
+        raise ValueError("Android startup timed out")
+
+    def connect(self, *, recover=False, boot=False):
         status = command("waydroid", "status")
-        ip = re.search(r"IP address:\s*([0-9.]+)", status).group(1)
+        import ipaddress
+
+        match = re.search(r"IP address:\s*([0-9.]+)", status)
+        if not match:
+            self.issue = "session_or_network_unavailable"
+            raise ValueError()
+        ip = str(ipaddress.IPv4Address(match.group(1)))
         self.serial = ip + ":5555"
-        require(self.serial + "\tdevice" in command("adb", "devices").splitlines())
+        rows = command("adb", "devices").splitlines()
+        if self.serial + "\tdevice" not in rows:
+            self.issue = "adb_unavailable"
+            if recover != self.serial or any(
+                r.startswith(self.serial + "\t") and not r.endswith("offline")
+                for r in rows
+            ):
+                raise ValueError()
+            require(
+                ipaddress.IPv4Address(ip).is_private
+                and not ipaddress.IPv4Address(ip).is_loopback
+            )
+            command("adb", "connect", self.serial)
+            if not boot:
+                require(
+                    self.serial + "\tdevice" in command("adb", "devices").splitlines()
+                )
+            self.issue = None
+        if boot:
+            self.await_boot()
         self.env = dict(
             os.environ,
             MOBILECLI_DEVICE=self.serial,
@@ -70,12 +113,15 @@ class Android:
         return command("adb", "-s", self.serial, *a)
 
     def unlocked(self):
+        self.issue = "android_locked_or_asleep"
         require(
             re.search(
                 r"(?m)^\s*showing=false\s*$", self.adb("shell", "dumpsys window policy")
             )
         )
         require("mWakefulness=Awake" in self.adb("shell", "dumpsys power"))
+
+        self.issue = None
 
     def cli(self, *a):
         r = json.loads(command(CLI, *a, env=self.env))
@@ -93,17 +139,32 @@ class Android:
         return nodes
 
     def health(self):
-        self.connect()
-        if self.foreground() == "com.android.permissioncontroller":
-            return {"status": "unavailable", "reason": "android_permission_prompt"}
-        nodes = self.view()
-        return {
-            "status": "reachable",
-            "package": SLACK,
-            "controls": len(nodes),
+        report = {
+            "status": "unavailable",
             "login": "unverified",
-            "display_required": False,
+            "virtual_display_required": True,
+            "desktop_required": "backend_dependent",
         }
+        try:
+            self.connect()
+            report.update(adb="connected", android="awake")
+            package = self.foreground()
+            if package != SLACK:
+                return report | {
+                    "reason": "android_permission_prompt"
+                    if package == "com.android.permissioncontroller"
+                    else "slack_background"
+                }
+            nodes = self.view()
+            return report | {
+                "status": "reachable",
+                "package": SLACK,
+                "controls": len(nodes),
+            }
+        except (ValueError, KeyError, OSError, sp.SubprocessError, TypeError):
+            return report | {
+                "reason": getattr(self, "issue", None) or "runtime_unavailable"
+            }
 
     def tap(self, n, long=False, package=SLACK):
         self.unlocked()
@@ -219,9 +280,14 @@ class Android:
 
     def attach(self, name, data):
         # Use a new directory; never overwrite an existing user file.
-        require(re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9._-]*\.html", name))
+        require(
+            re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9._-]*\.(html|pdf|md|txt|png)", name)
+        )
         nodes = self.view()
-        require(self.field(nodes)["text"] == self.req["text"])
+        editor = self.field(nodes)
+        require(editor["text"] == self.req["text"])
+        if "native" in self.req:
+            self.check_native(editor)
         self.tap(self.button(nodes, "add", "Attachments"))
         self.tap(
             one(
@@ -236,7 +302,7 @@ class Android:
         folder = self.adb("shell", "mktemp -d /sdcard/Download/wslack.XXXXXXXX").strip()
         require(re.fullmatch("/sdcard/Download/wslack[.][A-Za-z0-9]+", folder))
         remote = folder + "/" + name
-        self.staged = (remote, folder, sha(data))
+        self.staged = [*getattr(self, "staged", []), (remote, folder, sha(data))]
         selecting = False
         try:
             with tempfile.TemporaryDirectory() as d:
@@ -284,21 +350,30 @@ class Android:
 
         finally:
             if not selecting:
-                self.cleanup()
+                self.cleanup(last_only=True)
 
-    def cleanup(self):
-        if getattr(self, "staged", None):
-            remote, folder, expected = self.staged
+    def cleanup(self, last_only=False):
+        while getattr(self, "staged", None):
+            remote, folder, expected = self.staged[-1]
             if self.adb("shell", "sha256sum " + remote).split()[0] == expected:
                 self.adb("shell", "rm " + remote + " && rmdir " + folder)
-                self.staged = None
+                self.staged.pop()
+                if last_only:
+                    break
+            else:
+                break
 
     def chips(self, nodes):
         return [label(n) for n in nodes if n.get("identifier") == self.p["ids"]["chip"]]
 
     def ready(self):
+        if self.req.get("emoji"):
+            return self.reaction_target(False)
         nodes = self.view()
-        require(self.field(nodes)["text"] == self.req["text"])
+        editor = self.field(nodes)
+        require(editor["text"] == self.req["text"])
+        if "native" in self.req:
+            self.check_native(editor)
         require(self.chips(nodes) == self.req.get("files", []))
         if self.req.get("ts"):
             return self.button(nodes, "save", "Save changes")
@@ -349,7 +424,10 @@ class Android:
         return True
 
     def submit(self):
-        self.tap(self.ready())
+        button = self.ready()
+        deadline = getattr(self, "deadline", None)
+        require(deadline is None or time.time() < deadline)
+        self.tap(button)
 
     def verify(self):
         time.sleep(1)
@@ -395,8 +473,8 @@ class Android:
         ts = ".".join(m.groups())
         if parent:
             require(url == path + f"?thread_ts={parent}&cid={channel}")
-        else:
-            require(url in (path, path + f"?thread_ts={ts}&cid={channel}"))
+            return ts
+        require(url in (path, path + f"?thread_ts={ts}&cid={channel}"))
         return ts
 
     def visible(self, n):
@@ -418,7 +496,7 @@ def exact(nodes, text):
     return one(n for n in nodes if label(n) == text)
 
 
-class SelfDM(Android):
+class SelfDM(NativeComposer, Android):
     """Already-open self conversation, attested by a native message permalink."""
 
     def title(self):
@@ -455,21 +533,31 @@ class SelfDM(Android):
             )
         )
         require(self.visible(row))
-        require(label(control(walk([row]), "name")) == (author or self.p["author"]))
+        names = [n for n in walk([row]) if n.get("identifier") == "com.Slack:id/name"]
+        if names:
+            require(label(one(names)) == (author or self.p["author"]))
+        else:
+            require(
+                author in (None, self.p["author"])
+                and isinstance(self, Channel)
+                and self.p.get("private") is True
+            )
+            bar = list(walk([self.toolbar(u)]))
+            exact(bar, "Private")
+            one(n for n in bar if label(n).startswith("1 member •"))
+            siblings = control(u, "messages_list")["children"]
+            idx = one(i for i, x in enumerate(siblings) if x is row)
+            require(idx > 0)
+            prev = siblings[idx - 1]
+            require(
+                prev.get("identifier") == "com.Slack:id/message_layout"
+                and self.visible(prev)
+            )
+            require(label(control(walk([prev]), "name")) == self.p["author"])
         return row
 
     def link(self, text, author=None):
-        ts = self.copy_ts(self.row(self.view(), text, author), author)
-        self.row(self.view(), text, author)
-        return ts
-
-    def fresh(self, ts):
-        require(self.started_us and int(ts.replace(".", "")) > self.started_us)
-        require(ts > self.p["anchor_ts"])
-
-    def copy_ts(self, row, author=None, parent=None):
-        require(self.visible(row))
-        self.tap(row, True)
+        self.tap(self.row(self.view(), text, author), True)
         menu = self.view()
         if author is None:
             exact(menu, "Edit message")
@@ -478,16 +566,24 @@ class SelfDM(Android):
         self.cli("io", "clipboard", "set", marker)
         require(self.cli("io", "clipboard", "get")["text"] == marker)
         self.tap(copy)
-        return self.message_ts(self.cli("io", "clipboard", "get")["text"], parent)
+        self.observed_url = self.cli("io", "clipboard", "get")["text"]
+        ts = self.message_ts(self.observed_url)
+        self.row(self.view(), text, author)
+        return ts
 
     def identity(self, nodes, thread):
         if not thread:
             self.header(nodes)
-            require(not any(
-                n.get("identifier") == "com.Slack:id/broadcast_checkbox"
-                or "also send" in label(n).lower()
-                for n in self.controls(nodes)
-            ))
+            require(
+                not any(
+                    n.get("identifier") == "com.Slack:id/broadcast_checkbox"
+                    or (
+                        "also send" in label(n).lower()
+                        and n.get("identifier") != "com.Slack:id/msg_text"
+                    )
+                    for n in nodes
+                )
+            )
             return
         self.parent(nodes)
         self.broadcast(nodes)
@@ -523,9 +619,14 @@ class SelfDM(Android):
     def destination(self, u):
         return one(n for n in u if label(n) == self.title() and self.visible(n))
 
-    def editable(self, row):
+    def editable(self, row, channel_view=None):
         parts = list(walk([row]))
-        require(label(control(parts, "name")) == self.p["author"])
+        if channel_view is not None and not any(
+            x.get("identifier") == "com.Slack:id/name" for x in parts
+        ):
+            require(self.row(channel_view, self.p["anchor"]) is row)
+        else:
+            require(label(control(parts, "name")) == self.p["author"])
         require(label(control(parts, "msg_text")) == self.p["anchor"])
         require(
             not any(
@@ -558,6 +659,14 @@ class SelfDM(Android):
     def open_thread(self, readback=False):
         row = self.row(self.view(), self.p["anchor"], self.anchor_author())
         if readback:
+            for _ in range(10):
+                if any(
+                    n.get("identifier") == "com.Slack:id/replies_count"
+                    for n in walk([row])
+                ):
+                    break
+                time.sleep(1)
+                row = self.row(self.view(), self.p["anchor"], self.anchor_author())
             self.tap(control(walk([row]), "replies_count"))
             time.sleep(0.6)
             self.parent(self.view())
@@ -570,27 +679,135 @@ class SelfDM(Android):
             self.tap(control(u, "message_input_field"))
         self.identity(self.view(), True)
 
-    @staticmethod
-    def controls(nodes):
-        return [n for n in nodes if n.get("identifier") not in {
-            "com.Slack:id/msg_text", "com.Slack:id/message_input_field", "com.Slack:id/file_name"
-        }]
-
     def chips(self, nodes):
-        nodes = self.controls(nodes)
-        names = [
-            label(n)[6:-6]
+        posted = {
+            id(child)
+            for row in nodes
+            if row.get("identifier")
+            in ("com.Slack:id/message_layout", "com.Slack:id/message_details_layout")
+            for child in walk([row])
+        }
+        nodes = [
+            n
             for n in nodes
-            if label(n).startswith("File, ") and label(n).endswith(", html")
+            if id(n) not in posted and n.get("identifier") != "com.Slack:id/msg_text"
+        ]
+        names = [
+            label(n)[6:].rsplit(", ", 1)[0]
+            for n in nodes
+            if n.get("identifier") != "com.Slack:id/msg_text"
+            and label(n).startswith("File, ")
+            and label(n).count(", ") == 2
         ]
         require(
             len(names) == sum(label(n).lower().startswith("remove ") for n in nodes)
         )
         return names
 
+    def toolbar(self, u):
+        return control(u, "toolbar_compose")
+
+    def ensure_target(self):
+        if self.p.get("auto_open") is not True:
+            return
+        self.unlocked()
+        pkg = self.foreground()
+        if pkg == SLACK:
+            u = self.view()
+            home = {"Home", "Activity", "DMs", "Search", "Threads"} <= {
+                label(n) for n in u
+            }
+            if (
+                home
+                and not any(
+                    n.get("type") == "android.widget.EditText"
+                    or n.get("identifier")
+                    in (
+                        "com.Slack:id/message_input_field",
+                        "com.Slack:id/message_summary",
+                        "com.Slack:id/messages_list",
+                    )
+                    for n in u
+                )
+                and not self.chips(u)
+            ):
+                self.open_channel()
+                self.empty(self.view())
+                return
+            self.empty(u)
+            try:
+                self.header(u)
+                return
+            except ValueError:
+                pass
+        elif pkg not in (
+            "com.android.launcher3",
+            "org.lineageos.trebuchet",
+            "com.google.android.apps.nexuslauncher",
+        ):
+            self.issue = "device_in_use"
+            raise ValueError()
+        self.open_channel()
+        self.empty(self.view())
+
+    def reveal_target(self, u):
+        matches = [
+            n
+            for n in u
+            if label(n).replace("_\u200b", "_") == self.title()
+            and n["rect"]["x"] >= self.size[0]
+            and 0 <= n["rect"]["y"] < 105
+        ]
+        if len(matches) != 1 or not any(
+            n.get("identifier") == "com.Slack:id/home_index_nav_home_shroud" for n in u
+        ):
+            return False
+        r = control(u, "view_pager")["rect"]
+        require(r["width"] == self.size[0])
+        self.unlocked()
+        require(self.foreground() == SLACK)
+        self.adb(
+            "shell",
+            f"input swipe {int(r['width'] * 0.9)} {r['height'] // 2} {r['width'] // 10} {r['height'] // 2} 340",
+        )
+        return True
+
+    def open_channel(self):
+        team = self.p["team"]
+        require(re.fullmatch(r"T[A-Z0-9]{7,}", team))
+        channel = self.req["channel_id"]
+        require(re.fullmatch(self.channel_pattern, channel))
+        self.adb(
+            "shell",
+            f"am start -W -a android.intent.action.VIEW -d 'slack://channel?team={team}&id={channel}' -p com.Slack",
+        )
+        for attempt in range(12):
+            time.sleep(0.25)
+            try:
+                nodes = self.view()
+                if attempt == 3 and self.reveal_target(nodes):
+                    time.sleep(0.7)
+                    continue
+                self.header(nodes)
+                return
+            except (KeyError, ValueError):
+                if getattr(self, "issue", None):
+                    raise
+        raise ValueError("target_not_verified")
+
     def bind(self, req, p):
         self.req, self.p = req, p
-        self.connect()
+        require(
+            req["channel_id"] == p["channel_id"]
+            and re.fullmatch(self.channel_pattern, req["channel_id"])
+        )
+        if p.get("start_session") is True:
+            self.issue = "session_start_unavailable"
+            ensure_session(command)
+            self.issue = None
+        self.connect(
+            recover=p.get("reconnect_serial"), boot=p.get("start_session") is True
+        )
         self.size = tuple(
             map(
                 int,
@@ -604,10 +821,6 @@ class SelfDM(Android):
             and not (req.get("ts") and req.get("thread_ts"))
         )
         require(re.fullmatch(self.channel_pattern, req["channel_id"]))
-        if req.get("ts"):
-            require(req["ts"] == p["anchor_ts"])
-            require(not p["anchor"].endswith(" (edited)"))
-            require(req["text"] != p["anchor"])
 
     def empty(self, u):
         require(not control(u, "message_input_field")["text"] and not self.chips(u))
@@ -618,24 +831,123 @@ class SelfDM(Android):
             )
         )
 
+    def reaction_chip(self, row, selected):
+        pattern = re.escape(self.req["emoji"]) + r" emoji, [1-9][0-9]* reactions?"
+        return one(
+            n
+            for n in walk([row])
+            if re.fullmatch(pattern, label(n))
+            and n.get("selected") is selected
+            and n.get("clickable")
+            and n.get("enabled", True)
+            and self.visible(n)
+        )
+
+    def allow_first(self, u, row):
+        require(self.p.get("first_reaction") is True and self.p.get("private") is True)
+        require(
+            self.anchor_author() == self.p["author"]
+            and self.req["emoji"] == "white_check_mark"
+        )
+        one(n for n in walk([self.toolbar(u)]) if label(n).startswith("1 member •"))
+        require(
+            not any(
+                "reaction" in label(n).lower() or "reaction" in str(n.get("identifier"))
+                for n in walk([row])
+            )
+        )
+
+    def quick_button(self):
+        u = self.view()
+        exact(u, "Open emoji picker")
+        exact(u, "Edit message")
+        parent = one(
+            n
+            for n in u
+            if n.get("clickable")
+            and any(label(x) == "white check mark" for x in walk([n]))
+        )
+        require(self.visible(parent))
+        raw = json.loads(self.cli("dump", "ui", "--format", "raw")["rawData"])
+        match = one(
+            n
+            for n in walk(raw["hierarchy"])
+            if n.get("rect") == parent["rect"]
+            and n.get("clickable")
+            and any(
+                (x.get("content-desc") or x.get("text")) == "white check mark"
+                for x in walk([n])
+            )
+        )
+        require(
+            match.get("selected") is False
+            and match.get("checked") is False
+            and match.get("enabled") is True
+        )
+        return parent
+
+    def reaction_target(self, selected):
+        if not selected and getattr(self, "quick_menu", False):
+            return self.quick_button()
+        u = self.view()
+        self.empty(u)
+        row = self.row(u, self.p["anchor"], self.anchor_author())
+        if self.p.get("first_reaction") is True and not selected:
+            self.allow_first(u, row)
+            self.tap(row, True)
+            self.quick_menu = True
+            return self.quick_button()
+        if self.p.get("first_reaction") is True and selected:
+            require(
+                self.p.get("private") is True
+                and self.anchor_author() == self.p["author"]
+            )
+            one(n for n in walk([self.toolbar(u)]) if label(n).startswith("1 member •"))
+            require(self.req["emoji"] == "white_check_mark")
+            layout = control(walk([row]), "reactions_layout")
+            require(label(layout) == "1 reaction")
+            chip = exact(walk([layout]), "white_check_mark emoji, 1 reaction")
+            require(
+                self.visible(chip)
+                and label(control(walk([chip]), "reaction_count")) == "1"
+            )
+            return chip
+        chip = self.reaction_chip(row, selected)
+        expected = self.p["ids"]["reaction"]
+        require(
+            re.fullmatch(r"com\.Slack:id/\w+", expected)
+            and chip.get("identifier") == expected
+        )
+        return chip
+
     def attest(self):
         p = self.p
         target = self.req.get("ts") or self.req.get("thread_ts") or p["anchor_ts"]
         require(target == p["anchor_ts"])
         other = self.anchor_author() != p["author"]
         if other:
-            require(self.req.get("thread_ts") and not self.req.get("ts"))
+            require(
+                self.req.get("emoji")
+                or (self.req.get("thread_ts") and not self.req.get("ts"))
+            )
             require(self.link(p["witness"]) == p["witness_ts"])
         require(
             self.link(p["anchor"], self.anchor_author() if other else None) == target
         )
 
     def prepare(self, req, p, files):
+        if req.get("ts") and "native" in req:
+            require(p.get("replace_plain") is True)
         self.bind(req, p)
+        if p.get("auto_open"):
+            self.ensure_target()
         u = self.view()
         self.header(u)
         self.empty(u)
         self.attest()
+        if req.get("emoji"):
+            self.reaction_target(False)
+            return True
         if req.get("thread_ts"):
             self.open_thread()
         u = self.view()
@@ -647,7 +959,7 @@ class SelfDM(Android):
         )
         if req.get("ts"):
             row = self.row(u, p["anchor"])
-            self.editable(row)
+            self.editable(row, u)
             self.tap(row, True)
             self.tap(exact(self.view(), "Edit message"))
             e = self.field(self.view())
@@ -658,31 +970,104 @@ class SelfDM(Android):
         require(
             e.get("focused") and e["text"] == (p["anchor"] if req.get("ts") else "")
         )
-        self.fill(req["text"])
+        if "native" in req:
+            if req.get("ts"):
+                require(p.get("replace_plain") is True)
+                self.fill("")
+                require(not self.field(self.view())["text"])
+            self.compose()
+        else:
+            self.fill(req["text"])
         for name, data in files.items():
             self.attach(name, data)
             self.hide_keyboard()
         self.ready()
         return True
 
-    def delivered(self, nodes, expected=None):
-        expected = self.req["text"] if expected is None else expected
+    def single_reply_rows(self, rs):
+        require(
+            label(control(walk([rs]), "msg_details_footer_thread_info_label"))
+            == "1 reply"
+        )
+        rows = [
+            r
+            for r in rs["children"]
+            if r.get("identifier") == "com.Slack:id/message_layout"
+        ]
+        require(len(rows) == len(self.req["files"]) and rows)
+        require(label(control(walk([rows[0]]), "msg_text")) == self.req["text"])
+        for i, row in enumerate(rows):
+            control(walk([row]), "snippet_preview_view")
+            for x in walk([row]):
+                if i:
+                    require(
+                        x.get("identifier")
+                        not in ("com.Slack:id/name", "com.Slack:id/msg_text")
+                    )
+                if x.get("identifier") != "com.Slack:id/snippet_preview_text":
+                    require(
+                        not re.search(
+                            r"\b(pending|sending|failed|retry)\b",
+                            label(x),
+                            re.IGNORECASE,
+                        )
+                    )
+        return rows
+
+    def verify_snippets(self):
+        for i, name in enumerate(self.req["files"]):
+            u = self.view()
+            self.parent(u)
+            rows = self.single_reply_rows(control(u, "replies_list"))
+            preview = control(walk([rows[i]]), "snippet_preview_view")
+            require(self.visible(preview))
+            self.tap(preview, True)
+            menu = self.view()
+            exact(menu, "Copy link")
+            one(
+                n
+                for n in menu
+                if n.get("identifier") == "com.Slack:id/title" and label(n) == name
+            )
+            self.back()
+        u = self.view()
+        self.parent(u)
+        return self.single_reply_rows(control(u, "replies_list"))[0]
+
+    def delivered(self, nodes, expected=None, channel_view=None):
         row = one(
             n
             for n in nodes
             if n.get("identifier") == "com.Slack:id/message_layout"
             and any(
                 x.get("identifier") == "com.Slack:id/msg_text"
-                and label(x) == expected
+                and label(x) == (expected or self.req["text"])
                 for x in walk([n])
             )
         )
         parts = list(walk([row]))
-        require(label(control(parts, "name")) == self.p["author"])
-        require(
-            [label(x) for x in parts if x.get("identifier") == "com.Slack:id/file_name"]
-            == self.req["files"]
-        )
+        if channel_view is not None and not any(
+            x.get("identifier") == "com.Slack:id/name" for x in parts
+        ):
+            require(self.row(channel_view, expected) is row)
+        else:
+            require(label(control(parts, "name")) == self.p["author"])
+        names = [
+            label(x) for x in parts if x.get("identifier") == "com.Slack:id/file_name"
+        ]
+        if (
+            not names
+            and self.req.get("thread_ts")
+            and self.req["files"]
+            and any(
+                n.get("identifier") == "com.Slack:id/snippet_preview_view"
+                for n in parts
+            )
+        ):
+            row = self.verify_snippets()
+            require(label(control(walk([row]), "name")) == self.p["author"])
+        else:
+            require(names == self.req["files"])
         require(
             not any(
                 re.search(
@@ -691,20 +1076,21 @@ class SelfDM(Android):
                     re.IGNORECASE,
                 )
                 for x in parts
-                if x.get("identifier") not in ("com.Slack:id/msg_text", "com.Slack:id/file_name")
+                if x.get("identifier")
+                not in ("com.Slack:id/msg_text", "com.Slack:id/file_name")
             )
         )
         return row
 
     def reconcile(self, req, p):
         self.bind(req, p)
-        self.hide_keyboard()
         u = self.view()
         self.empty(u)
         if req.get("thread_ts") and any(
             n.get("identifier") == "com.Slack:id/message_details_layout" for n in u
         ):
             self.parent(u)
+            self.hide_keyboard()
             self.back()
             u = self.view()
         self.header(u)
@@ -716,7 +1102,19 @@ class SelfDM(Android):
         self.reopen()
         return self.readback()
 
+    def fresh(self, ts):
+        require(self.started_us and int(ts.replace(".", "")) > self.started_us)
+        require(ts > self.p["anchor_ts"])
+
     def readback(self):
+        if self.req.get("emoji"):
+            self.attest()
+            self.reaction_target(True)
+            self.receipt = {
+                "message_ts": self.req["ts"],
+                "permalink": self.observed_url,
+            }
+            return True
         if self.req.get("thread_ts"):
             self.attest()
             self.open_thread(readback=True)
@@ -724,7 +1122,7 @@ class SelfDM(Android):
             self.parent(u)
             require(not control(u, "message_input_field")["text"])
             row = self.delivered(walk([control(u, "replies_list")]))
-            self.fresh(self.copy_ts(row, parent=self.req["thread_ts"]))
+            self.reply_evidence(control(walk([row]), "msg_text"))
         else:
             text = self.req["text"] + (" (edited)" if self.req.get("ts") else "")
             ts = self.link(text)
@@ -734,7 +1132,8 @@ class SelfDM(Android):
                 require(ts == self.req["ts"])
             else:
                 self.fresh(ts)
-            self.delivered(walk([control(u, "messages_list")]), text)
+            self.delivered(walk([control(u, "messages_list")]), text, channel_view=u)
+            self.receipt = {"message_ts": ts, "permalink": self.observed_url}
         self.cleanup()
         return True
 
@@ -747,11 +1146,90 @@ class Channel(SelfDM):
     def title(self):
         return self.p["channel"]
 
+    def toolbar(self, u):
+        if not self.p.get("private") or any(
+            n.get("identifier") == "com.Slack:id/toolbar_compose" for n in u
+        ):
+            return super().toolbar(u)
+        # New Slack layout: untagged title group directly under the content root.
+        root = one(n for n in u if n.get("identifier") == "android:id/content")
+        bar = one(
+            n
+            for n in root["children"]
+            if n.get("type") == "android.view.View"
+            and not n.get("identifier")
+            and len(n.get("children") or []) == 3
+            and label(n["children"][0]) == "Private"
+            and re.match(r"^[1-9][0-9,]* members? •", label(n["children"][2]))
+        )
+        r = bar["rect"]
+        require(
+            self.visible(bar)
+            and r["y"] + r["height"] <= control(u, "messages_list")["rect"]["y"]
+        )
+        return bar
+
+    def header(self, u):
+        bar = self.toolbar(u)
+        require(
+            self.visible(
+                one(
+                    n
+                    for n in walk([bar])
+                    if label(n).replace("_\u200b", "_") == self.title()
+                )
+            )
+        )
+        require(
+            not any(
+                n.get("identifier") == "com.Slack:id/message_details_toolbar" for n in u
+            )
+        )
+
+    def reopen(self):
+        if not self.p.get("team"):
+            return super().reopen()
+        self.hide_keyboard()
+        if self.req.get("thread_ts"):
+            self.parent(self.view())
+            self.back()
+        self.header(self.view())
+        self.back()
+        try:
+            self.open_channel()
+        except ValueError:
+            u = self.view()
+            require(
+                {"Home", "Activity", "DMs", "Search", "Threads"}
+                <= {label(n) for n in u}
+            )
+            require(
+                not any(
+                    n.get("type") == "android.widget.EditText"
+                    or n.get("identifier") == "com.Slack:id/message_input_field"
+                    for n in u
+                )
+            )
+            self.unlocked()
+            require(self.foreground() == SLACK)
+            w, h = self.size
+            self.adb(
+                "shell", f"input swipe {int(w * 0.9)} {h // 2} {w // 10} {h // 2} 340"
+            )
+            time.sleep(1)
+            u = self.view()
+            self.header(u)
+            self.empty(u)
+
     def anchor_author(self):
         return self.p["anchor_author"]
 
     def subtitle(self):
+        if self.p.get("private") is True:
+            return "Message in  " + self.title()
         return "#" + self.title()
 
     def broadcast_label(self):
+        if self.p.get("private") is True:
+            return "Also send to  \u2060" + self.title()
         return "Also send to " + self.subtitle()

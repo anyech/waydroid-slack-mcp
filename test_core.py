@@ -201,6 +201,13 @@ class Reconcile(Fixture):
         self.assertEqual(r["reason"], "grant_id_conflict")
         self.assertFalse(self.ui.calls)
 
+    def test_upgrade_pending(self):
+        self.pend(self.grant["digest"] + ":1700000000000001")
+        self.assertEqual(self.rec()["status"], "confirmed")
+        self.assertEqual(self.ui.started_us, 1700000000000001)
+        self.assertEqual(self.call(), "confirmed")
+        self.assertNotIn("tap", self.ui.calls)
+
     def test_stamp_survives_recovery(self):
         self.ui.verify = lambda: False
         self.assertEqual(self.call(), "unknown")
@@ -221,7 +228,7 @@ class Reconcile(Fixture):
             return execute(self.req, self.grant, self.root, self.root, self.ui)["reason"]
 
         with locked(self.root):
-            self.assertEqual(reason(), "device_lock_unavailable")
+            self.assertEqual(reason(), "device_busy")
         (self.root / "a.html").unlink()
         self.assertEqual(reason(), "attachment_unavailable")
         self.assertFalse(self.ui.calls)

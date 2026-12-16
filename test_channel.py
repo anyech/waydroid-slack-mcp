@@ -179,6 +179,7 @@ class ChannelTests(unittest.TestCase):
         a = self.a
         a.req = {"ts": a.p["anchor_ts"], "text": "new", "files": []}
         a.link = Mock(return_value=a.req["ts"])
+        a.observed_url = "https://test.slack.com/archives/C12345678/p1700000000000001"
         a.field = Mock(return_value={"text": ""})
         a.cleanup = Mock()
         parts = [n("name", "Me"), n("msg_text", "new (edited)")]
@@ -191,3 +192,81 @@ class ChannelTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 a.readback()
             parts.pop()
+class ColdLayoutTests(unittest.TestCase):
+    def test_private_title_without_resource_id(self):
+        a = Channel()
+        a.size = (780, 838)
+        a.p = dict(channel="general", private=True)
+        bar = n(
+            "unused",
+            children=[
+                n("icon", "Private"),
+                n("title", "general"),
+                n("count", "1 member • 3 tabs"),
+            ],
+        )
+        bar.update(identifier=None, type="android.view.View")
+        root = dict(identifier="android:id/content", children=[bar])
+        messages = n("messages_list")
+        messages["rect"]["y"] = 96
+        u = [root, bar, messages]
+        a.header(u)
+        for i in range(3):
+            child = bar["children"][i]
+            old = child["text"]
+            child["text"] = "wrong"
+            with self.assertRaises(ValueError):
+                a.header(u)
+            child["text"] = old
+        messages["rect"]["y"] = 1
+        with self.assertRaises(ValueError):
+            a.header(u)
+
+    def test_home_only(self):
+        a = Channel()
+        a.p = dict(auto_open=True)
+        a.foreground = lambda: "com.Slack"
+        a.unlocked = Mock()
+        a.open_channel = Mock()
+        home = [n("nav", x) for x in ("Home", "Activity", "DMs", "Search", "Threads")]
+        for extra in [
+            dict(type="android.widget.EditText"),
+            n("message_input_field", "draft"),
+        ]:
+            a.view = Mock(return_value=home + [extra])
+            with self.assertRaises(ValueError):
+                a.ensure_target()
+            a.open_channel.assert_not_called()
+        a.view = Mock(side_effect=[home, [n("message_input_field")]])
+        a.ensure_target()
+        a.open_channel.assert_called_once()
+
+
+class GroupedTests(unittest.TestCase):
+    def test_grouped_self(self):
+        a = Channel()
+        a.size = (780, 838)
+        a.p = dict(author="Me", private=True, channel="test")
+        a.req = dict(text="second", files=[])
+        bar = n(
+            "toolbar_compose",
+            children=[
+                n("title", "test"),
+                n("icon", "Private"),
+                n("count", "1 member • 3 tabs"),
+            ],
+        )
+        first = n("message_layout", children=[n("name", "Me")])
+        second = n("message_layout", children=[n("msg_text", "second")])
+        listing = n("messages_list", children=[first, second])
+        u = [bar, listing]
+        self.assertIs(a.row(u, "second"), second)
+        for item in (first["children"][0], bar["children"][2], bar["children"][1]):
+            old = item["text"]
+            item["text"] = "Other"
+            with self.assertRaises(ValueError):
+                a.row(u, "second")
+            item["text"] = old
+        listing["children"].insert(1, n("divider"))
+        with self.assertRaises(ValueError):
+            a.row(u, "second")

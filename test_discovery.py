@@ -6,7 +6,7 @@ import unittest
 class ToolDiscovery(unittest.TestCase):
     def test_portable_input_schemas(self):
         tools = asyncio.run(server.tools())
-        self.assertEqual(len(tools), 4)
+        self.assertEqual(len(tools), 5)
         for tool in tools:
             spec = tool.inputSchema
             self.assertEqual(spec.get("type"), "object", tool.name)

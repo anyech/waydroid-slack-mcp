@@ -28,11 +28,13 @@ def locked(root):
 
 
 def attachments(root, names):
-    if len(names) > 1:
+    if len(names) > 4 or len(set(names)) != len(names):
         raise ValueError()
     result = {}
     for name in names:
-        if not re.fullmatch(r"[\w-][\w. -]{0,110}\.html", name):
+        if not re.fullmatch(
+            r"[a-zA-Z0-9_-][a-zA-Z0-9._-]{0,109}\.(html|pdf|md|txt|png)", name
+        ):
             raise ValueError()
         fd = os.open(root / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as f:
@@ -57,6 +59,36 @@ def durable(path, value):
         os.close(fd)
 
 
+def check_expiry(grant):
+    if "expires_at" in grant:
+        end = grant["expires_at"]
+        return type(end) is int and end > time.time()
+    return True
+
+
+def confirmed(done, fingerprint, ui=None, source=None):
+    result = {"status": "confirmed"}
+    path = done.with_suffix(".receipt")
+    if ui is None:
+        result["replayed"] = True
+        if path.is_file():
+            try:
+                saved = json.loads(path.read_text())
+                if saved["digest"] == fingerprint:
+                    result.update({k: saved[k] for k in ("message_ts", "permalink")})
+            except (ValueError, KeyError, TypeError, OSError):
+                pass
+    else:
+        result["evidence"] = source
+        observed = getattr(ui, "receipt", None)
+        if isinstance(observed, dict):
+            result.update({k: observed[k] for k in ("message_ts", "permalink")})
+            if not path.exists():
+                durable(path, json.dumps(dict(result, digest=fingerprint)))
+        durable(done, fingerprint)
+    return result
+
+
 def execute(req, grant, root, state, ui):
     def reject(reason):
         return {"status": "not_submitted", "reason": reason}
@@ -64,16 +96,14 @@ def execute(req, grant, root, state, ui):
     if not grant:
         return reject("approval_required")
     uncertain = False
-    acquired = False
     try:
         with locked(state):
-            acquired = True
-            if not isinstance(grant.get("id"), str) or not grant["id"].strip():
-                return reject("invalid_request_or_grant")
             token = sha(grant["id"].encode())
-            if (
-                not req["text"].strip()
-                or re.search(r"[\x00-\x09\x0b-\x1f]|<[@!#]|@\w", req["text"])
+            if not grant["id"].strip():
+                return reject("invalid_request_or_grant")
+            if not req["text"].strip() or (
+                "native" not in req
+                and re.search(r"[\x00-\x09\x0b-\x1f]|<[@!#]|@\w", req["text"])
             ):
                 return reject("plain_text_only")
             try:
@@ -87,26 +117,54 @@ def execute(req, grant, root, state, ui):
             done = state / (token + ".done")
             if pending.exists() or done.exists():
                 uncertain = True
-                if not pending.exists() or pending.read_text().partition(":")[0] != fingerprint:
+                if (
+                    pending.exists()
+                    and pending.read_text().partition(":")[0] != fingerprint
+                ):
                     return reject("grant_id_conflict")
-                if done.exists() and done.read_text() == fingerprint:
-                    return {"status": "confirmed", "replayed": True}
-                return {"status": "unknown", "reason": "delivery_unverified"}
+                if (
+                    pending.exists()
+                    and pending.read_text().partition(":")[0] == fingerprint
+                    and done.exists()
+                    and done.read_text() == fingerprint
+                ):
+                    return confirmed(done, fingerprint)
+                return {"status": "unknown", "reason": "reconcile_before_retry"}
+            if not check_expiry(grant):
+                return reject("approval_expired")
+            start = time.monotonic_ns()
             if not ui.prepare(req, grant["profile"], files):
                 return reject("preflight_failed_check_draft")
-            ui.started_us = time.time_ns() // 1000
-            durable(pending, f"{fingerprint}:{ui.started_us}")
+            if not check_expiry(grant):
+                return reject("approval_expired_check_draft")
+            stamp = time.time_ns() // 1000
+            durable(pending, f"{fingerprint}:{stamp}")
             uncertain = True
+            ui.started_us = ui.native_since = stamp
+            ready = time.monotonic_ns()
+            ui.deadline = grant.get("expires_at")
             ui.submit()
-            if ui.verify():
-                durable(done, fingerprint)
-                return {"status": "confirmed", "evidence": "native_ui"}
-    except Exception:  # noqa: BLE001 — transport failures must never expose a draft or invite retry
-        if not acquired:
-            return reject("device_lock_unavailable")
+            sent = time.monotonic_ns()
+            verified = ui.verify()
+            end = time.monotonic_ns()
+            timing = {
+                "prepare": (ready - start) // 1000000,
+                "submit": (sent - ready) // 1000000,
+                "verify": (end - sent) // 1000000,
+            }
+            outcome = (
+                confirmed(done, fingerprint, ui, "native_ui")
+                if verified
+                else {"status": "unknown", "reason": "reconcile_before_retry"}
+            )
+            return outcome | {"timing_ms": timing}
+    except BlockingIOError:
         if not uncertain:
-            return reject("preflight_failed_check_draft")
-    return {"status": "unknown", "reason": "delivery_unverified"}
+            return reject("device_busy")
+    except Exception:  # noqa: BLE001 — transport failures must never expose a draft or invite retry
+        if not uncertain:
+            return reject(getattr(ui, "issue", None) or "preflight_failed_check_draft")
+    return {"status": "unknown", "reason": "reconcile_before_retry"}
 
 
 def reconcile(req, grant, root, state, ui):
@@ -115,21 +173,21 @@ def reconcile(req, grant, root, state, ui):
     def reject(reason):
         return {"status": "reconcile_unavailable", "reason": reason}
 
-    unknown = {"status": "unknown", "reason": "delivery_unverified"}
+    unknown = {"status": "unknown", "reason": "reconcile_before_retry"}
     if not grant:
         return reject("approval_required")
     try:
         with locked(state):
-            if (
-                not req["text"].strip()
-                or re.search(r"[\x00-\x09\x0b-\x1f]|<[@!#]|@\w", req["text"])
+            if not grant["id"].strip():
+                return reject("invalid_request_or_grant")
+            if not req["text"].strip() or (
+                "native" not in req
+                and re.search(r"[\x00-\x09\x0b-\x1f]|<[@!#]|@\w", req["text"])
             ):
                 return reject("plain_text_only")
             fingerprint = digest(req, attachments(root, req.get("files", [])))
             if fingerprint != grant["digest"]:
                 return reject("approval_mismatch")
-            if not isinstance(grant.get("id"), str) or not grant["id"].strip():
-                return reject("invalid_request_or_grant")
             token = sha(grant["id"].encode())
             pending = state / (token + ".pending")
             done = state / (token + ".done")
@@ -139,13 +197,16 @@ def reconcile(req, grant, root, state, ui):
                 return reject("grant_id_conflict")
             if done.exists():
                 if done.read_text() == fingerprint:
-                    return {"status": "confirmed", "replayed": True}
+                    return confirmed(done, fingerprint)
                 return unknown
             stamp = pending.read_text().partition(":")[2]
-            ui.started_us = int(stamp) if re.fullmatch(r"[1-9][0-9]{15}", stamp) else None
+            ui.started_us = ui.native_since = (
+                int(stamp) if re.fullmatch(r"[1-9][0-9]{15}", stamp) else None
+            )
             if ui.reconcile(req, grant["profile"]):
-                durable(done, fingerprint)
-                return {"status": "confirmed", "evidence": "native_ui_reconcile"}
+                return confirmed(done, fingerprint, ui, "native_ui_reconcile")
+    except BlockingIOError:
+        return reject("device_busy")
     except Exception:  # noqa: BLE001 — never leak message text or invite a resend
         if "fingerprint" not in locals():
             return reject("reconcile_preflight_failed")
