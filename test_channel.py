@@ -151,9 +151,18 @@ class ChannelTests(unittest.TestCase):
 
     def test_status_words_in_attachment(self):
         self.a.req["files"] = ["retry.html"]
-        self.a.delivered([n("message_layout", children=[
-            n("msg_text", "answer"), n("name", "Me"), n("file_name", "retry.html")
-        ])])
+        self.a.delivered(
+            [
+                n(
+                    "message_layout",
+                    children=[
+                        n("msg_text", "answer"),
+                        n("name", "Me"),
+                        n("file_name", "retry.html"),
+                    ],
+                )
+            ]
+        )
 
     def test_ignore_message_not_broadcast_control(self):
         a = self.a
@@ -183,15 +192,227 @@ class ChannelTests(unittest.TestCase):
         a.field = Mock(return_value={"text": ""})
         a.cleanup = Mock()
         parts = [n("name", "Me"), n("msg_text", "new (edited)")]
-        a.view = Mock(return_value=[n("messages_list", children=[
-            n("message_layout", children=parts)
-        ])])
+        a.view = Mock(
+            return_value=[
+                n("messages_list", children=[n("message_layout", children=parts)])
+            ]
+        )
         self.assertTrue(a.readback())
         for status in ("Sending", "Failed", "Retry", "Pending"):
             parts.append(n("status", status))
             with self.assertRaises(ValueError):
                 a.readback()
             parts.pop()
+
+    def history(self):
+        a = self.a
+        a.p.update(
+            channel="demo-room_one",
+            team="T12345678",
+            auto_open=True,
+            private=True,
+            anchor_author="Me",
+        )
+        a.req["files"] = []
+        a.size = (780, 838)
+        a.foreground = Mock(return_value="com.Slack")
+        a.unlocked = Mock()
+        a.adb = Mock()
+        a.link = Mock(return_value=a.p["anchor_ts"])
+        a.tap = Mock()
+        a.native_since = 1700000000000002
+        return a
+
+    def page(self, text="later", draft=""):
+        row = n(
+            "message_layout",
+            children=[
+                n("msg_text", text),
+                n("name", "Me"),
+                n("replies_count", "3 replies"),
+            ],
+        )
+        listing = n("messages_list", children=[row])
+        listing["rect"] = dict(x=0, y=100, width=780, height=560)
+        return [
+            n("toolbar_compose", children=[n("title", "demo-\u200broom_\u200bone")]),
+            listing,
+            n("message_input_field", draft),
+        ]
+
+    def test_history_title(self):
+        a = self.history()
+        a.header(self.page())
+        for title in ("demo-room_two", "dem\u200bo-room_one", "demo_room_one"):
+            with self.assertRaises(ValueError):
+                a.header([n("toolbar_compose", children=[n("title", title)])])
+
+    def test_history_seek(self):
+        a = self.history()
+        a.view = lambda: self.page("question" if a.adb.called else "later")
+        a.attest()
+        a.adb.assert_called_once()
+        a.link.assert_called_once_with("question", None)
+
+    def test_history_fail_closed(self):
+        for page in (self.page(draft="busy"), self.page(), self.page("question")):
+            a = self.history()
+            a.view = lambda page=page: page
+            if page[1]["children"][0]["children"][0]["text"] == "question":
+                a.link.return_value = "1700000000.000099"
+            with self.assertRaises(ValueError):
+                a.attest()
+            self.assertLessEqual(a.adb.call_count, 1)
+            a.tap.assert_not_called()
+
+    def test_history_reply_only(self):
+        a = self.history()
+        row = n("message_layout", children=[n("msg_text", "answer"), n("name", "Me")])
+        thread = [
+            n("toolbar_subtitle", a.subtitle()),
+            n("replies_list", children=[row]),
+            n("message_input_field"),
+        ]
+        a.view = Mock(return_value=thread)
+        a.bind = Mock()
+        a.hide_keyboard = Mock()
+        a.cleanup = Mock()
+        a.reply_evidence = Mock()
+        self.assertTrue(a.reconcile(a.req, a.p))
+        a.reply_evidence.assert_called_once_with(row["children"][0])
+        a.link.assert_not_called()
+
+    def test_history_existing_replies(self):
+        a = self.history()
+        page = self.page("question")
+        thread = [
+            n("toolbar_subtitle", a.subtitle()),
+            n(
+                "message_details_layout",
+                children=[n("name", "Me"), n("msg_text", "question")],
+            ),
+            n("message_input_field"),
+            n("broadcast_checkbox", a.broadcast_label()),
+        ]
+        a.view = lambda: thread if a.tap.called else page
+        a.broadcast = Mock()
+        a.open_thread()
+        a.tap.assert_called_once_with(page[1]["children"][0]["children"][2])
+        a.broadcast.assert_called_once()
+
+    def test_history_wrong_thread(self):
+        a = self.history()
+        sub = n("toolbar_subtitle", "Message in  demo-\u200broom_one")
+        u = [sub, n("replies_list"), n("message_input_field", "draft")]
+        with self.assertRaises(ValueError):
+            a.exit_same_channel_thread(u)
+        a.tap.assert_not_called()
+        u[-1]["text"] = ""
+        self.assertTrue(a.exit_same_channel_thread(u))
+        a.tap.assert_called_once_with(sub)
+        sub["text"] += "x"
+        self.assertFalse(a.exit_same_channel_thread(u))
+
+    def test_history_duplicate_parent(self):
+        a = self.history()
+        page = self.page("question")
+        page[1]["children"] *= 2
+        a.view = lambda: page
+        with self.assertRaises(ValueError):
+            a.attest()
+        a.link.assert_not_called()
+        a.tap.assert_not_called()
+
+    def test_history_reply_link(self):
+        a = self.history()
+        url = "https://test.slack.com/archives/C12345678/p1700000000000003?thread_ts=1700000000.000001&cid=C12345678"
+        for bad in (
+            url.replace("001&", "002&"),
+            url.replace("C1", "C2"),
+            url.replace("003?", "002?"),
+            url.replace("test.", "other."),
+        ):
+            with self.assertRaises(ValueError):
+                a.verify_reply_url(bad)
+        a.verify_reply_url(url)
+        self.assertEqual(a.receipt["permalink"], url)
+
+    def test_history_clipped_parent(self):
+        a = self.history()
+        msg = n("msg_text", "question")
+        card = n("message_details_layout", children=[msg])
+        listing = n("replies_list", children=[card])
+        listing["rect"].update(width=780, height=134, x=0, y=95)
+        u = [
+            n("toolbar_subtitle", a.subtitle()),
+            listing,
+            card,
+            n("message_input_field"),
+        ]
+        a.view = lambda: u
+        a.adb.side_effect = lambda *_: card["children"].append(n("name", "Me"))
+        a.reveal_parent(u)
+        a.parent(u)
+        a.adb.assert_called_once()
+        msg["text"] = "similar"
+        with self.assertRaises(ValueError):
+            a.reveal_parent(u)
+        a.adb.assert_called_once()
+
+    def test_history_tiny_editor(self):
+        a = self.history()
+        a.thread_bound = a.req["thread_ts"]
+        sub = n("toolbar_subtitle", a.subtitle())
+        editor = n("message_input_field", "answer")
+        listing = n("replies_list")
+        listing["rect"].update(height=77)
+        card = n(
+            "message_details_layout",
+            children=[n("msg_text", "question"), n("name", "Me")],
+        )
+        expanded = [sub, listing, editor]
+        collapsed = [sub, card, editor]
+        a.hide_keyboard = Mock()
+        a.broadcast = Mock()
+        a.view = Mock(side_effect=[collapsed, expanded])
+        a.identity(list(expanded), True)
+        a.tap.assert_called_once_with(editor)
+        a.broadcast.assert_called_once()
+        for wrong in (
+            [sub, card, n("message_input_field", "other")],
+            [sub, listing, editor],
+        ):
+            a.view = Mock(return_value=wrong)
+            with self.assertRaises(ValueError):
+                a.identity(list(expanded), True)
+        a.view = Mock(
+            side_effect=[collapsed, [sub, listing, n("message_input_field", "other")]]
+        )
+        with self.assertRaises(ValueError):
+            a.identity(list(expanded), True)
+        a.view = Mock(side_effect=[collapsed, expanded])
+        a.broadcast = Mock(side_effect=ValueError())
+        with self.assertRaises(ValueError):
+            a.identity(list(expanded), True)
+
+        popup = {"identifier": "android:id/suggestionWindowContainer"}
+        a.broadcast = Mock()
+        a.back = Mock()
+        a.view = Mock(side_effect=[collapsed, [popup], expanded])
+        a.identity(list(expanded), True)
+        a.back.assert_called_once()
+
+    def test_history_duplicate_binding(self):
+        a = self.history()
+        a.req.update(native="<@U12345678|alex> <@U12345679|alex>", text="@alex @alex")
+        a.p["members"] = {
+            k: {"name": "Alex", "handle": "alex"} for k in ("U12345678", "U12345679")
+        }
+        a.editor = Mock(side_effect=AssertionError("must reject before composition"))
+        with self.assertRaises(ValueError):
+            a.compose()
+
+
 class ColdLayoutTests(unittest.TestCase):
     def test_private_title_without_resource_id(self):
         a = Channel()

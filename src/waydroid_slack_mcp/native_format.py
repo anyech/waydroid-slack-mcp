@@ -199,10 +199,12 @@ class NativeComposer:
             and "".join(x[1] for x in parts) == self.req["text"]
         )
         # Check every mapping before the first draft mutation.
+        bindings = {}
         for kind, title, target in parts:
             if kind == "mention":
                 member = self.p["members"][target]
                 require(member["handle"] == title[1:] and member["name"])
+                require(bindings.setdefault(title[1:].casefold(), target) == target)
         self.prefix = ""
         for i, (kind, title, target) in enumerate(parts):
             if (
@@ -262,4 +264,4 @@ class NativeComposer:
         require(self.cli("io", "clipboard", "get")["text"] == marker)
         self.tap(exact(u, "Copy link to message"))
         self.verify_reply_url(self.cli("io", "clipboard", "get")["text"])
-        self.parent(self.view())
+        self.thread_context(self.view())

@@ -92,3 +92,12 @@ The sample's null button IDs mean **no identifier**, not a wildcard. The English
 **Channel mode can send real messages.** This package is tested with simulated screens. Do not use it as a sandbox. It needs mode channel, a C or G channel ID, channel (name without #), anchor_author and the other profile fields above. If the anchor is someone else's, only replies are supported and witness plus witness_ts must identify a visible post of your own. Never test in a shared channel without explicit authorization.
 
 An optional grant expires_at is a Unix timestamp in whole seconds. Expiry blocks new submissions, not recovery. Protect .receipt files: they can contain private message permalinks.
+
+### Historical channel replies
+For your own older parent, bind the exact channel, team, anchor body, author
+and timestamp in the channel profile. Set auto_open to true and supply the
+same thread_ts in the request. A bounded scan can move up to eight times;
+this is not a workspace search. A mismatch, ambiguous row or draft blocks
+submission. If the parent scrolls away after submission, confirmation still
+requires an editable matching reply with a fresh permalink for that parent.
+Run uv run --locked python acceptance_history.py for a device-free simulation.
