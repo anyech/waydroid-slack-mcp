@@ -1226,9 +1226,21 @@ class SelfDM(NativeComposer, Android):
         return row
 
     def confirm_reply(self, u):
-        self.thread_context(u)
-        self.empty(u)
-        row = self.delivered(walk([control(u, "replies_list")]))
+        # A nonzero reply count may refer only to earlier messages.
+        for attempt in range(6):
+            self.thread_context(u)
+            self.empty(u)
+            listing = control(u, "replies_list")
+            if any(
+                n.get("identifier") == "com.Slack:id/msg_text"
+                and label(n) == self.req["text"]
+                for n in walk([listing])
+            ):
+                break
+            require(attempt < 5)
+            time.sleep(0.5)
+            u = self.view()
+        row = self.delivered(walk([listing]))
         self.reply_evidence(control(walk([row]), "msg_text"))
         self.cleanup()
         return True

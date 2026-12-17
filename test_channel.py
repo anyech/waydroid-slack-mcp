@@ -412,6 +412,32 @@ class ChannelTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             a.compose()
 
+    def test_history_delayed_reply(self):
+        a = self.history()
+
+        def thread(*texts):
+            rows = [
+                n("message_layout", children=[n("msg_text", text), n("name", "Me")])
+                for text in texts
+            ]
+            return [
+                n("toolbar_subtitle", a.subtitle()),
+                n("replies_list", children=rows),
+                n("message_input_field"),
+            ]
+
+        a.cleanup = Mock()
+        a.reply_evidence = Mock()
+        a.view = Mock(return_value=thread("earlier", "answer"))
+        self.assertTrue(a.confirm_reply(thread("earlier")))
+        a.view.assert_called_once()
+        a.reply_evidence.assert_called_once()
+        a.view.reset_mock()
+        with self.assertRaises(ValueError):
+            a.confirm_reply(thread("answer", "answer"))
+        a.view.assert_not_called()
+        a.tap.assert_not_called()
+
 
 class ColdLayoutTests(unittest.TestCase):
     def test_private_title_without_resource_id(self):
