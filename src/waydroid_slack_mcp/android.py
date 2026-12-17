@@ -563,8 +563,21 @@ class SelfDM(NativeComposer, Android):
 
     def link(self, text, author=None):
         self.tap(self.row(self.view(), text, author), True)
+        ts = self.copy_timestamp(author is None)
+        self.row(self.view(), text, author)
+        return ts
+
+    def thread_link(self, nodes):
+        self.parent(nodes)
+        parent = control(nodes, "message_details_layout")
+        body = control(walk([parent]), "msg_text")
+        require(self.visible(body))
+        self.tap(body, True)
+        return self.copy_timestamp(self.anchor_author() == self.p["author"])
+
+    def copy_timestamp(self, own):
         menu = self.view()
-        if author is None:
+        if own:
             exact(menu, "Edit message")
         copy = exact(menu, "Copy link to message")
         marker = os.urandom(12).hex()
@@ -573,7 +586,6 @@ class SelfDM(NativeComposer, Android):
         self.tap(copy)
         self.observed_url = self.cli("io", "clipboard", "get")["text"]
         ts = self.message_ts(self.observed_url)
-        self.row(self.view(), text, author)
         return ts
 
     def identity(self, nodes, thread):
@@ -784,6 +796,11 @@ class SelfDM(NativeComposer, Android):
         u = self.view()
         self.empty(u)
         self.reveal_parent(u)
+        if isinstance(self, Channel) and self.p.get("auto_open") is True:
+            require(self.thread_link(u) == self.req["thread_ts"])
+            u = self.view()
+            self.empty(u)
+            self.reveal_parent(u)
         self.thread_bound = self.req["thread_ts"]
         if not any(n.get("identifier") == "com.Slack:id/broadcast_checkbox" for n in u):
             self.tap(control(u, "message_input_field"))
@@ -1253,7 +1270,10 @@ class SelfDM(NativeComposer, Android):
         if req.get("thread_ts") and any(
             n.get("identifier") == "com.Slack:id/replies_list" for n in u
         ):
-            return self.confirm_reply(u)
+            self.thread_context(u)
+            self.empty(u)
+            self.reopen()
+            return self.readback()
         if req.get("thread_ts") and any(
             n.get("identifier") == "com.Slack:id/message_details_layout" for n in u
         ):

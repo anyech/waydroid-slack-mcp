@@ -117,6 +117,11 @@ class Screen(Channel):
             node.setdefault("type", "View")
         return list(walk(root))
 
+    def thread_link(self, nodes):
+        self.parent(nodes)
+        assert self.pane == "thread" and not self.text
+        return self.req["thread_ts"]
+
     def link(self, text, author=None):
         assert self.pane == "older" and text == "original"
         return self.message_ts(

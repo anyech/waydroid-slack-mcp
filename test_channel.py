@@ -278,9 +278,14 @@ class ChannelTests(unittest.TestCase):
         a.hide_keyboard = Mock()
         a.cleanup = Mock()
         a.reply_evidence = Mock()
+        a.reopen = Mock()
+        a.attest = Mock()
+        a.open_thread = Mock()
         self.assertTrue(a.reconcile(a.req, a.p))
+        a.reopen.assert_called_once()
+        a.attest.assert_called_once()
+        a.open_thread.assert_called_once_with(readback=True)
         a.reply_evidence.assert_called_once_with(row["children"][0])
-        a.link.assert_not_called()
 
     def test_history_existing_replies(self):
         a = self.history()
@@ -296,6 +301,12 @@ class ChannelTests(unittest.TestCase):
         ]
         a.view = lambda: thread if a.tap.called else page
         a.broadcast = Mock()
+        a.thread_link = Mock(return_value="1700000000.000099")
+        with self.assertRaises(ValueError):
+            a.open_thread()
+        a.broadcast.assert_not_called()
+        a.tap.reset_mock()
+        a.thread_link.return_value = a.req["thread_ts"]
         a.open_thread()
         a.tap.assert_called_once_with(page[1]["children"][0]["children"][2])
         a.broadcast.assert_called_once()
