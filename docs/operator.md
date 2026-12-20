@@ -124,7 +124,7 @@ For a new channel post with an older anchor, set `auto_open: true`,
 post timestamp. Omit `anchor`. For a reply to your own post, omit both
 anchor fields (keep anchor_author); pass thread_ts or permalink in the
 request. Set private=true for private channels. The adapter looks through
-up to nine screens, six candidates per screen, for an editable permalink
+up to nine screens, for an editable permalink
 with the exact host, channel and timestamp. It checks the parent again
 inside the thread. Group channels require a visible author. Omit an unknown
 team instead of guessing; open the target channel yourself in that case.

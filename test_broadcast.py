@@ -200,3 +200,73 @@ class ParentScan(unittest.TestCase):
             a.message_ts(
                 base + "1700000000000002?thread_ts=1700000000.000001&cid=C99999999"
             )
+
+
+class FinalEvidence(unittest.TestCase):
+    def test_setup_failure_does_not_consume_send(self):
+        import tempfile
+        from pathlib import Path
+        from waydroid_slack_mcp.core import execute
+
+        req = normalize(SEND, BODY | {"reply_broadcast": True})
+        a = Screen()
+        a.prepare = Mock(return_value=True)
+        a.enable_broadcast = Mock(side_effect=ValueError())
+        a.ready = Mock()
+        a.tap = Mock()
+        a.req = req
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            result = execute(
+                req,
+                {"id": "test", "profile": PROFILE, "digest": digest(req, {})},
+                root,
+                root,
+                a,
+            )
+            self.assertEqual(result["status"], "not_submitted")
+            self.assertEqual(list(root.glob("*.pending")), [])
+            a.tap.assert_not_called()
+
+    def test_projection_native_menu(self):
+        from waydroid_slack_mcp.android import Channel
+        import test_channel as tc
+
+        f = tc.ChannelTests()
+        f.setUp()
+        a = f.history()
+        a.req.update(reply_broadcast=True, files=[])
+        a.view = Mock(
+            side_effect=[
+                [
+                    n("toolbar_subtitle", a.subtitle()),
+                    n("replies_list"),
+                    n("message_input_field"),
+                ],
+                f.page("answer"),
+                f.page("answer"),
+            ]
+        )
+        a.hide_keyboard = a.back = Mock()
+        a.press_message = Mock()
+        a.copy_message_url = Mock(return_value="same")
+        self.assertEqual(Channel.channel_reply_url(a), "same")
+        a.copy_message_url.assert_called_once_with(True)
+
+    def test_do_not_verify_thread_snippets_in_channel(self):
+        a = Screen()
+        a.bind(
+            {
+                "files": ["test.txt"],
+                "thread_ts": BODY["thread_ts"],
+                "text": "abc",
+                "reply_broadcast": True,
+            },
+            PROFILE,
+        )
+        a.verify_snippets = Mock(side_effect=AssertionError("thread method"))
+        row = n(
+            "message_layout",
+            children=[n("msg_text", "abc"), n("name", "Me"), n("snippet_preview_view")],
+        )
+        self.assertIs(a.delivered([row], channel_view=[row]), row)

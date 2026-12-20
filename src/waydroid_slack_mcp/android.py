@@ -488,9 +488,6 @@ class Android:
     def submit(self):
         deadline = getattr(self, "deadline", None)
         require(deadline is None or time.time() < deadline)
-        if self.req.get("reply_broadcast"):
-            self.ready()
-            self.enable_broadcast()
         button = self.ready()
         require(deadline is None or time.time() < deadline)
         self.tap(button)
@@ -1435,8 +1432,12 @@ class SelfDM(NativeComposer, Android):
                 for n in parts
             )
         ):
-            row = self.verify_snippets()
-            require(label(control(walk([row]), "name")) == self.p["author"])
+            if channel_view is None:
+                row = self.verify_snippets()
+                require(label(control(walk([row]), "name")) == self.p["author"])
+            else:
+                # The thread verified files. The projection must share its permalink.
+                require(self.req.get("reply_broadcast") is True)
         else:
             require(names == self.req["files"])
         require(
@@ -1647,7 +1648,6 @@ class Channel(SelfDM):
         require(re.fullmatch(r"[0-9]{10}\.[0-9]{6}", target))
         require(p.get("auto_open") is True and self.anchor_author() == p["author"])
         require(p.get("anchor_ts", target) == target)
-        checked = set()
         for u, listing in self.anchor_pages(not current_only):
             candidates = []
             for row in walk([listing]):
@@ -1676,10 +1676,7 @@ class Channel(SelfDM):
                     )
                 ):
                     candidates.append(label(texts[0]))
-            for text in reversed(candidates[-6:]):
-                if text in checked:
-                    continue
-                checked.add(text)
+            for text in reversed(candidates):
                 try:
                     stamp = self.link(text)
                 except ThreadReply:

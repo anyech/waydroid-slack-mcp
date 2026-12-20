@@ -72,3 +72,17 @@ class Clipboard(unittest.TestCase):
             with self.assertRaises(ValueError):
                 a.copy_message_url(True)
             self.assertLessEqual(a.cli.call_count, 10)
+
+
+class Bounds(unittest.TestCase):
+    def test_covered(self):
+        device = Channel()
+        device.size = (780, 838)
+        row = n("message_layout", children=[n("msg_text", "match")])
+        listing = n("replies_list", children=[row])
+        listing["rect"]["y"] = 100
+        self.assertEqual(reader.extract(device, listing, "match", ""), [])
+        row["rect"]["y"] = 100
+        self.assertEqual(reader.extract(device, listing, "match", ""), [])
+        row["children"][0]["rect"]["y"] = 100
+        self.assertEqual(len(reader.extract(device, listing, "match", "")), 1)

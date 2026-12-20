@@ -155,6 +155,13 @@ def execute(req, grant, root, state, ui):
             start = time.monotonic_ns()
             if not ui.prepare(req, grant["profile"], files):
                 return reject("preflight_failed_check_draft")
+            if req.get("reply_broadcast"):
+                if not check_expiry(grant):
+                    return reject("approval_expired_check_draft")
+                ui.issue = "broadcast_setup_failed_check_draft"
+                ui.enable_broadcast()
+                ui.ready()
+                ui.issue = None
             if not check_expiry(grant):
                 return reject("approval_expired_check_draft")
             stamp = time.time_ns() // 1000

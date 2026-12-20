@@ -32,20 +32,26 @@ def thread_rows(device, title, query, author):
 
 
 def extract(device, messages, query, author):
+    def inside(node):
+        box = messages["rect"]
+        rect = node["rect"]
+        return device.visible(node) and all(
+            box[k] <= rect[k] and rect[k] + rect[d] <= box[k] + box[d]
+            for k, d in (("x", "width"), ("y", "height"))
+        )
+
     result = []
     for row in messages.get("children") or []:
-        if row.get("identifier") != "com.Slack:id/message_layout" or not device.visible(
-            row
-        ):
+        if row.get("identifier") != "com.Slack:id/message_layout" or not inside(row):
             continue
         parts = list(walk([row]))
         texts = [x for x in parts if x.get("identifier") == "com.Slack:id/msg_text"]
-        if len(texts) != 1 or not device.visible(texts[0]):
+        if len(texts) != 1 or not inside(texts[0]):
             continue
         names = [
             label(x)
             for x in parts
-            if x.get("identifier") == "com.Slack:id/name" and device.visible(x)
+            if x.get("identifier") == "com.Slack:id/name" and inside(x)
         ]
         name = names[0] if len(names) == 1 else None
         text = label(texts[0])
