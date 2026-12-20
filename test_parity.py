@@ -49,3 +49,26 @@ class Parity(unittest.TestCase):
         nodes[0]["text"] = "#wrong"
         with self.assertRaises(ValueError):
             reader.thread_rows(a, "demo", "", "")
+
+
+class Clipboard(unittest.TestCase):
+    def test_async_copy(self):
+        from unittest.mock import patch
+        from waydroid_slack_mcp.android import Channel
+
+        a = Channel()
+        a.view = Mock(
+            return_value=[n("menu", "Edit message"), n("copy", "Copy link to message")]
+        )
+        a.tap = Mock()
+        url = "https://test.slack.com/archives/C12345678/p1700000000000001"
+        with patch("os.urandom", return_value=b"m"), patch("time.sleep"):
+            a.cli = Mock(
+                side_effect=[{}, {"text": "6d"}, {"text": "6d"}, {"text": url}]
+            )
+            self.assertEqual(a.copy_message_url(True), url)
+            a.tap.assert_called_once()
+            a.cli = Mock(return_value={"text": "6d"})
+            with self.assertRaises(ValueError):
+                a.copy_message_url(True)
+            self.assertLessEqual(a.cli.call_count, 10)

@@ -702,8 +702,14 @@ class SelfDM(NativeComposer, Android):
         self.cli("io", "clipboard", "set", marker)
         require(self.cli("io", "clipboard", "get")["text"] == marker)
         self.tap(copy)
-        self.observed_url = self.cli("io", "clipboard", "get")["text"]
-        return self.observed_url
+        for attempt in range(5):
+            if attempt:
+                time.sleep(0.2)
+            value = self.cli("io", "clipboard", "get")["text"]
+            if value and value != marker:
+                self.observed_url = value
+                return value
+        raise ValueError("clipboard_not_updated")
 
     def identity(self, nodes, thread):
         if not thread:
