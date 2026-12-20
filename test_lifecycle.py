@@ -372,3 +372,113 @@ class Split(unittest.TestCase):
         second["children"].append(n("msg_text", "unrelated"))
         with self.assertRaises(ValueError):
             a.single_reply_rows(rs)
+
+
+class Transport(unittest.TestCase):
+    ip = "192.168.240.9"
+    serial = ip + ":5555"
+    status = (
+        "Session: RUNNING\nContainer: RUNNING\nIP address: "
+        + ip
+        + "\nWayland display: wayland-mcp\n"
+    )
+
+    def setUp(self):
+        self.ui = Channel()
+        self.ui.unlocked = Mock()
+        self.ui.adb = Mock(return_value="1")
+        self.state = ""
+        self.failed = True
+        self.stops = 0
+        self.calls = []
+        self.profile = {"recover": self.serial, "boot": True, "repair": True}
+        self.enterContext(patch("time.sleep"))
+        self.enterContext(patch(Channel.__module__ + ".command", self.run_cmd))
+
+    def run_cmd(self, *cmd):
+        self.calls.append(cmd)
+        if cmd == ("waydroid", "status"):
+            return self.status
+        if cmd == ("adb", "devices"):
+            return self.serial + "\t" + self.state if self.state else ""
+        if cmd == ("adb", "connect", self.serial):
+            if hasattr(self, "error"):
+                raise self.error
+            return getattr(self, "result", "No route to host")
+        if cmd[:2] == ("ip", "neigh"):
+            return self.ip + " FAILED" if self.failed else self.ip + " STALE"
+        if cmd[:3] == ("systemctl", "--user", "is-active"):
+            return "active"
+        if cmd == ("waydroid", "session", "stop"):
+            self.stops += 1
+            self.status = "Session: STOPPED"
+            return ""
+        if cmd[:3] == ("systemctl", "--user", "restart"):
+            self.status = (
+                Transport.status.replace(self.ip, "192.168.240.8")
+                if hasattr(self, "changed")
+                else Transport.status
+            )
+            self.state = "device"
+            return ""
+        raise AssertionError(cmd)
+
+    def test_health_only_observes(self):
+        self.assertEqual(self.ui.health()["reason"], "waydroid_link_failed")
+        self.assertEqual([c[0] for c in self.calls], ["waydroid", "adb", "ip"])
+
+    def test_rebuild_once(self):
+        self.ui.connect(**self.profile)
+        self.assertEqual(self.stops, 1)
+        self.ui.unlocked.assert_called_once()
+
+    def test_no_rebuild_without_evidence(self):
+        for state, failed, enabled in [
+            ("unauthorized", True, True),
+            ("offline", False, True),
+            ("", True, False),
+        ]:
+            self.state, self.failed = state, failed
+            with self.assertRaises(ValueError):
+                self.ui.connect(**(self.profile | {"repair": enabled}))
+            self.assertEqual(self.stops, 0)
+
+    def test_never_restart_other_session(self):
+        self.status = self.status.replace("wayland-mcp", "wayland-user")
+        with self.assertRaises(ValueError):
+            self.ui.connect(**self.profile)
+        self.assertEqual(self.stops, 0)
+
+    def test_no_route_nonzero(self):
+        import subprocess
+
+        self.error = subprocess.CalledProcessError(
+            1, ["adb"], output=b"No route to host"
+        )
+        self.ui.connect(**self.profile)
+        self.assertEqual(self.stops, 1)
+
+    def test_stale_failure_not_enough(self):
+        for result in ("failed to authenticate", "Connection refused", "connected"):
+            self.result = result
+            with self.assertRaises(ValueError):
+                self.ui.connect(**self.profile)
+            self.assertEqual(self.stops, 0)
+
+    def test_wrong_ip_after_restart(self):
+        self.changed = True
+        with self.assertRaises(ValueError):
+            self.ui.connect(**self.profile)
+        self.assertEqual(self.stops, 1)
+        self.ui.unlocked.assert_not_called()
+
+    def test_reconcile_never_rebuilds(self):
+        p = {
+            "channel_id": "C12345678",
+            "repair_session": True,
+            "start_session": True,
+            "reconnect_serial": self.serial,
+        }
+        with self.assertRaises(ValueError):
+            self.ui.reconcile({"channel_id": p["channel_id"]}, p)
+        self.assertEqual(self.stops, 0)

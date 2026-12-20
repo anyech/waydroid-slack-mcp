@@ -65,13 +65,31 @@ RestartSec=5
     }
 
 
-def ensure_session(run):
+def ensure_session(run, *, rebuild=False):
     status = run("waydroid", "status")
-    if re.search(r"Session:\s*RUNNING", status):
+    if rebuild:
+        unit = "slack-mcp-session.service"
+        if not all(
+            re.search(rf"(?m)^{key}:[ \t]+{value}[ \t]*$", status)
+            for key, value in (
+                ("Session", "RUNNING"),
+                ("Container", "RUNNING"),
+                ("Wayland display", "wayland-mcp"),
+                ("IP address", re.escape(rebuild)),
+            )
+        ):
+            raise ValueError("not the dedicated session")
+        run("systemctl", "--user", "is-active", unit)
+        run("waydroid", "session", "stop")
+        if not re.search(r"Session:\s*STOPPED", run("waydroid", "status")):
+            raise ValueError("session did not stop")
+        run("systemctl", "--user", "restart", "--no-block", unit)
+    elif re.search(r"Session:\s*RUNNING", status):
         return
-    if not re.search(r"Session:\s*STOPPED", status):
+    elif not re.search(r"Session:\s*STOPPED", status):
         raise ValueError("unknown session state")
-    run("systemctl", "--user", "start", "--no-block", "slack-mcp-session.service")
+    else:
+        run("systemctl", "--user", "start", "--no-block", "slack-mcp-session.service")
     for _ in range(40):
         time.sleep(1)
         status = run("waydroid", "status")

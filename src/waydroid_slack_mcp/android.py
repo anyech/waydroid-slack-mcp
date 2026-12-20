@@ -49,7 +49,7 @@ def command(*args, env=None):
         args,
         stdin=sp.DEVNULL,
         stdout=sp.PIPE,
-        stderr=sp.DEVNULL,
+        stderr=sp.STDOUT if args[:2] == ("adb", "connect") else sp.DEVNULL,
         check=True,
         timeout=12,
         env=env,
@@ -62,11 +62,8 @@ class Android:
     def await_boot(self):
         self.issue = "android_starting"
         for _ in range(40):
-            rows = command("adb", "devices").splitlines()
-            states = [r.split()[1] for r in rows if r.startswith(self.serial + "\t")]
-            require(states in ([], ["offline"], ["device"]))
             if (
-                states == ["device"]
+                self.transport()
                 and self.adb("shell", "getprop sys.boot_completed").strip() == "1"
             ):
                 self.issue = None
@@ -74,7 +71,33 @@ class Android:
             time.sleep(0.5)
         raise ValueError("Android startup timed out")
 
-    def connect(self, *, recover=False, boot=False):
+    def transport(self):
+        states = [
+            row.split()[1]
+            for row in command("adb", "devices").splitlines()
+            if row.startswith(self.serial + "\t")
+        ]
+        if states == ["device"]:
+            return True
+        if states not in ([], ["offline"]):
+            self.issue = (
+                "adb_unauthorized" if "unauthorized" in states else "adb_unavailable"
+            )
+            raise ValueError(self.issue)
+        self.issue = "adb_offline" if states else "adb_unavailable"
+        return False
+
+    def link_failed(self, ip):
+        try:
+            row = command("ip", "neigh", "show", "to", ip, "dev", "waydroid0")
+        except (OSError, sp.SubprocessError):
+            return False
+        if row.split() == [ip, "FAILED"]:
+            self.issue = "waydroid_link_failed"
+            return True
+        return False
+
+    def connect(self, *, recover=False, boot=False, repair=False):
         status = command("waydroid", "status")
         import ipaddress
 
@@ -84,23 +107,33 @@ class Android:
             raise ValueError()
         ip = str(ipaddress.IPv4Address(match.group(1)))
         self.serial = ip + ":5555"
-        rows = command("adb", "devices").splitlines()
-        if self.serial + "\tdevice" not in rows:
-            self.issue = "adb_unavailable"
-            if recover != self.serial or any(
-                r.startswith(self.serial + "\t") and not r.endswith("offline")
-                for r in rows
-            ):
-                raise ValueError()
+        if not self.transport():
+            if recover != self.serial:
+                self.link_failed(ip)
+                raise ValueError(self.issue)
             require(
                 ipaddress.IPv4Address(ip).is_private
                 and not ipaddress.IPv4Address(ip).is_loopback
             )
-            command("adb", "connect", self.serial)
-            if not boot:
-                require(
-                    self.serial + "\tdevice" in command("adb", "devices").splitlines()
-                )
+            try:
+                result = command("adb", "connect", self.serial)
+            except sp.CalledProcessError as exc:
+                result = (exc.output or b"").decode(errors="replace")
+            if re.search("unauthorized|authenticat|denied", result, re.IGNORECASE):
+                self.issue = "adb_unauthorized"
+                raise ValueError(self.issue)
+            if not self.transport():
+                if self.link_failed(ip):
+                    require(boot and repair and "No route to host" in result)
+                    self.issue = "session_recovery_failed"
+                    ensure_session(command, rebuild=ip)
+                    status = command("waydroid", "status")
+                    match = re.search(r"IP address:\s*([0-9.]+)", status)
+                    require(match and match[1] == ip)
+                    if not self.transport():
+                        command("adb", "connect", self.serial)
+                elif not boot:
+                    raise ValueError(self.issue)
             self.issue = None
         if boot:
             self.await_boot()
@@ -958,7 +991,9 @@ class SelfDM(NativeComposer, Android):
             ensure_session(command)
             self.issue = None
         self.connect(
-            recover=p.get("reconnect_serial"), boot=p.get("start_session") is True
+            recover=p.get("reconnect_serial"),
+            boot=p.get("start_session") is True,
+            repair=p.get("repair_session") is True,
         )
         self.size = tuple(
             map(
@@ -1263,7 +1298,7 @@ class SelfDM(NativeComposer, Android):
         return True
 
     def reconcile(self, req, p):
-        self.bind(req, p)
+        self.bind(req, p | {"repair_session": False})
         if req.get("thread_ts"):
             self.hide_keyboard()
         u = self.view()

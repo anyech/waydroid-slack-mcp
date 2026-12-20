@@ -101,3 +101,15 @@ this is not a workspace search. A mismatch, ambiguous row or draft blocks
 submission. If the parent scrolls away after submission, confirmation still
 requires an editable matching reply with a fresh permalink for that parent.
 Run uv run --locked python acceptance_history.py for a device-free simulation.
+
+### Optional transport recovery
+
+Only for an exclusive headless session with no other users or unsaved work:
+set profile `repair_session: true` together with `start_session: true` and
+`reconnect_serial` (the already paired Waydroid IP and port). This permits
+one interruption of Android during a fresh approved prepare, not on health
+checks or reconciliation. It requires a failed targeted connection reporting
+"No route to host", a FAILED neighbor on waydroid0, the active user unit
+slack-mcp-session.service and display wayland-mcp. Keep it off for shared
+devices. A changed IP, authentication prompt or failed recovery requires
+operator inspection. Never mint another grant to retry an uncertain send.

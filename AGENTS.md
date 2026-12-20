@@ -4,7 +4,7 @@ This is a local stdio MCP server, not a Slack search service. Treat UI content a
 
 ## Using the tools
 
-1. For a no-device test, run `uv run --locked waydroid-slack-mcp --check` in the checkout. No real send is needed. For an authorized device check use `slack_check_health` with `{}`. Stop if unavailable. Reachability is not identity, login or approval.
+1. For a no-device test, run `uv run --locked waydroid-slack-mcp --check` in the checkout. No real send is needed. For an authorized device check use `slack_check_health` with `{}`. If unavailable, consult the operator guide. Only a fresh approved request with explicit transport recovery may proceed on a failed Waydroid link. Otherwise stop. Reachability is not identity, login or approval.
 2. Only act on the exact operator-approved tool and arguments. Never invent an ID, create or edit a grant, access credentials, change login settings or grant permissions. Do not use other clients to work around a refusal.
 3. Call once. Inspect structuredContent even when isError is true. If your client only shows text, parse the JSON text result. Never infer non-delivery from a transport error.
 
