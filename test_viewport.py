@@ -125,3 +125,21 @@ class Viewport(unittest.TestCase):
         with self.assertRaises(ValueError):
             a.reveal_long_message(self.page, False)
         a.tap.assert_not_called()
+
+    def test_broadcast_below_parent(self):
+        a = self.a
+        a.req.update(reply_broadcast=True, files=[])
+        latest = tc.ChannelTests.page(self, "answer")
+        a.view = lambda: latest if a.adb.call_count >= 2 else self.page
+        self.assertIs(a.reveal_long_message(self.page, False), latest)
+        self.assertEqual(a.adb.call_count, 2)
+        a.tap.assert_not_called()
+
+    def test_missing_broadcast_bounded(self):
+        a = self.a
+        a.req.update(reply_broadcast=True, files=[])
+        a.view = Mock(return_value=self.page)
+        with self.assertRaises(ValueError):
+            a.reveal_long_message(self.page, False)
+        self.assertLessEqual(a.adb.call_count, 14)
+        a.tap.assert_not_called()

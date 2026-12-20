@@ -1488,15 +1488,22 @@ class SelfDM(NativeComposer, Android):
                 if not thread and self.solo_channel(u):
                     return u
             elif not thread:
-                if attempt >= 5:
-                    return u
                 jumps = self.latest_controls(u)
                 if jumps and not jumped:
                     self.tap(one(jumps))
                     jumped = True
-                time.sleep(0.5)
-                u = self.view()
-                continue
+                    time.sleep(0.5)
+                    u = self.view()
+                    continue
+                # A closed thread can leave the channel at its old parent.
+                if not self.req.get("reply_broadcast") or attempt < 2:
+                    if attempt >= 5:
+                        return u
+                    time.sleep(0.5)
+                    u = self.view()
+                    continue
+                if attempt == 13:
+                    raise ValueError("broadcast_not_visible")
             require(self.visible(listing))
             r = listing["rect"]
             require(r["height"] >= 200)
