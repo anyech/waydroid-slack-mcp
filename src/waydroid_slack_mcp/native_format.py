@@ -385,16 +385,6 @@ class NativeComposer:
         self.receipt = {"message_ts": stamp[:10] + "." + stamp[10:], "permalink": url}
 
     def reply_evidence(self, row):
-        import os
-
-        from .android import exact, require
-
         self.press_message(row, self.view(), "replies_list")
-        u = self.view()
-        exact(u, "Edit message")
-        marker = os.urandom(12).hex()
-        self.cli("io", "clipboard", "set", marker)
-        require(self.cli("io", "clipboard", "get")["text"] == marker)
-        self.tap(exact(u, "Copy link to message"))
-        self.verify_reply_url(self.cli("io", "clipboard", "get")["text"])
+        self.verify_reply_url(self.copy_message_url(True))
         self.thread_context(self.view())

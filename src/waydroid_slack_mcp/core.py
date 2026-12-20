@@ -76,6 +76,8 @@ def confirmed(done, fingerprint, ui=None, source=None):
                 saved = json.loads(path.read_text())
                 if saved["digest"] == fingerprint:
                     result.update({k: saved[k] for k in ("message_ts", "permalink")})
+                    if saved.get("broadcast_confirmed") is True:
+                        result["broadcast_confirmed"] = True
             except (ValueError, KeyError, TypeError, OSError):
                 pass
     else:
@@ -83,6 +85,8 @@ def confirmed(done, fingerprint, ui=None, source=None):
         observed = getattr(ui, "receipt", None)
         if isinstance(observed, dict):
             result.update({k: observed[k] for k in ("message_ts", "permalink")})
+            if observed.get("broadcast_confirmed") is True:
+                result["broadcast_confirmed"] = True
             if not path.exists():
                 durable(path, json.dumps(dict(result, digest=fingerprint)))
         durable(done, fingerprint)

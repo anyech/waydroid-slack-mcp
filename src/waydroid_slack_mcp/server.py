@@ -59,14 +59,17 @@ schemas = {
             },
             "permalink": {
                 "type": "string",
-                "description": "Parent post URL, never broadcast",
+                "description": "Parent post URL; no broadcast by default",
             },
             "native": {
                 "type": "boolean",
                 "const": True,
                 "description": "Calibrated UI only: <@U12345678|alex1> and <https://slack.com/help|Help>.",
             },
-            "reply_broadcast": {"type": "boolean", "const": False},
+            "reply_broadcast": {
+                "type": "boolean",
+                "description": "Channel replies only. Explicit approval required to also post to channel. Default false.",
+            },
             "files": {
                 "type": "array",
                 "maxItems": 4,
@@ -132,6 +135,47 @@ if TITLE:
     )
 
 
+PREVIEW = "slack_preview_message"
+THREAD = "slack_read_visible_thread"
+THREAD_TITLE = os.environ.get("WAYDROID_SLACK_THREAD_TITLE", "").strip()
+PREVIEWS = os.environ.get("WAYDROID_SLACK_PREVIEW") == "1"
+if PREVIEWS:
+    schemas[PREVIEW] = schemas[SEND]
+    descriptions[PREVIEW] = (
+        "Offline validation and display text. Does not open files, authorize, save a draft or submit."
+    )
+if THREAD_TITLE:
+    schemas[THREAD] = schema(
+        {
+            key: {"type": "string", "pattern": r"\S", "maxLength": 200}
+            for key in ("query", "author")
+        },
+        [],
+    )
+    descriptions[THREAD] = (
+        "Current visible thread replies only. Exact display-author and literal text filters. Not full history or authenticated identity."
+    )
+
+
+def preview(args):
+    req = normalize(SEND, args)
+    parts = (
+        parse(req["native"], req.get("bold_headings", False)) if "native" in req else []
+    )
+    return {
+        "status": "ok",
+        "scope": "offline_only",
+        "channel_id": req["channel_id"],
+        "thread_ts": req.get("thread_ts"),
+        "text": req["text"],
+        "files": req["files"],
+        "reply_broadcast": req.get("reply_broadcast", False),
+        "mentions": [target for kind, _, target in parts if kind == "mention"],
+        "links": [target for kind, _, target in parts if kind == "link"],
+        "headings": [title for kind, title, _ in parts if kind == "heading"],
+    }
+
+
 @app.list_tools()
 async def tools():
     return [
@@ -140,10 +184,10 @@ async def tools():
             description=descriptions[k],
             inputSchema=v,
             annotations=types.ToolAnnotations(
-                readOnlyHint=k in (HEALTH, READ, SEARCH),
+                readOnlyHint=k in (HEALTH, READ, SEARCH, THREAD, PREVIEW),
                 destructiveHint=k == EDIT,
-                idempotentHint=k == HEALTH,
-                openWorldHint=k != HEALTH,
+                idempotentHint=k in (HEALTH, PREVIEW),
+                openWorldHint=k not in (HEALTH, PREVIEW),
             ),
         )
         for k, v in schemas.items()
@@ -182,6 +226,10 @@ def normalize(name, args):
             raise ValueError()
         args = dict(args, **{key: stamp, "expected_host": host})
         del args[link]
+    if args.get("reply_broadcast") and (
+        name != SEND or not args.get("thread_ts") or args["channel_id"][0] not in "CG"
+    ):
+        raise ValueError("broadcast_requires_channel_thread")
     if name == EDIT and "ts" not in args:
         raise ValueError()
     if not args["message"].strip() or (
@@ -200,11 +248,15 @@ def normalize(name, args):
                 x[1] for x in parse(markup, args.get("bold_headings", False))
             ),
         )
-    return {
-        k: v
-        for k, v in args.items()
-        if k not in ("message", "reply_broadcast", "files")
-    } | {"text": args["message"], "files": args.get("files", [])}
+    return (
+        {
+            k: v
+            for k, v in args.items()
+            if k not in ("message", "reply_broadcast", "files")
+        }
+        | {"text": args["message"], "files": args.get("files", [])}
+        | ({"reply_broadcast": True} if args.get("reply_broadcast") else {})
+    )
 
 
 def load_grant():
@@ -224,11 +276,27 @@ def load_grant():
 
 def dispatch(name, args):
     failure = "reconcile_unavailable" if name == CHECK else "not_submitted"
-    if name in (READ, SEARCH):
-        if not TITLE or not Draft202012Validator(schemas[name]).is_valid(args):
+    if name == PREVIEW:
+        if PREVIEWS:
+            try:
+                return preview(args)
+            except (ValueError, KeyError, TypeError):
+                pass
+        return {"status": "unavailable", "reason": "disabled_or_invalid"}
+    if name in (READ, SEARCH, THREAD):
+        if name not in schemas or not Draft202012Validator(schemas[name]).is_valid(
+            args
+        ):
             return {"status": "unavailable", "reason": "disabled_or_invalid"}
         try:
             with locked(STATE):
+                if name == THREAD:
+                    return reader.read(
+                        THREAD_TITLE,
+                        args.get("query", ""),
+                        thread=True,
+                        author=args.get("author", ""),
+                    )
                 return reader.read(TITLE, args.get("query", ""))
         except Exception:  # noqa: BLE001 - never expose device output
             return {"status": "unavailable", "reason": "screen_unverified"}
@@ -311,7 +379,12 @@ async def check():
     params = StdioServerParameters(
         command=sys.executable,
         args=["-B", "-m", "waydroid_slack_mcp"],
-        env={"WAYDROID_SLACK_GRANT": "", "WAYDROID_SLACK_VISIBLE_TITLE": TITLE},
+        env={
+            "WAYDROID_SLACK_GRANT": "",
+            "WAYDROID_SLACK_VISIBLE_TITLE": TITLE,
+            "WAYDROID_SLACK_THREAD_TITLE": THREAD_TITLE,
+            "WAYDROID_SLACK_PREVIEW": "1" if PREVIEWS else "",
+        },
     )
     async with stdio_client(params) as (r, w), ClientSession(r, w) as client:
         await client.initialize()

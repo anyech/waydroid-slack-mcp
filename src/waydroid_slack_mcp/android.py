@@ -19,6 +19,10 @@ DEFAULT_CLI = "mobilecli"
 CLI = mobilecli(DEFAULT_CLI)
 
 
+class ThreadReply(ValueError):
+    """A valid reply permalink is not a parent post."""
+
+
 def require(ok):
     if not ok:
         raise ValueError("UI mismatch")
@@ -482,8 +486,12 @@ class Android:
         return True
 
     def submit(self):
-        button = self.ready()
         deadline = getattr(self, "deadline", None)
+        require(deadline is None or time.time() < deadline)
+        if self.req.get("reply_broadcast"):
+            self.ready()
+            self.enable_broadcast()
+        button = self.ready()
         require(deadline is None or time.time() < deadline)
         self.tap(button)
 
@@ -532,7 +540,14 @@ class Android:
         if parent:
             require(url == path + f"?thread_ts={parent}&cid={channel}")
             return ts
-        require(url in (path, path + f"?thread_ts={ts}&cid={channel}"))
+        if url != path:
+            reply = re.fullmatch(
+                r"thread_ts=([0-9]{10}\.[0-9]{6})&cid=" + re.escape(channel),
+                url.partition("?")[2],
+            )
+            require(reply)
+            if reply[1] != ts:
+                raise ThreadReply()
         return ts
 
     def visible(self, n):
@@ -676,6 +691,9 @@ class SelfDM(NativeComposer, Android):
         return self.copy_timestamp(self.anchor_author() == self.p["author"])
 
     def copy_timestamp(self, own):
+        return self.message_ts(self.copy_message_url(own))
+
+    def copy_message_url(self, own):
         menu = self.view()
         if own:
             exact(menu, "Edit message")
@@ -685,8 +703,7 @@ class SelfDM(NativeComposer, Android):
         require(self.cli("io", "clipboard", "get")["text"] == marker)
         self.tap(copy)
         self.observed_url = self.cli("io", "clipboard", "get")["text"]
-        ts = self.message_ts(self.observed_url)
-        return ts
+        return self.observed_url
 
     def identity(self, nodes, thread):
         if not thread:
@@ -717,17 +734,37 @@ class SelfDM(NativeComposer, Android):
         require(label(control(parent, "msg_text")) == self.p["anchor"])
         require(label(control(parent, "name")) == self.anchor_author())
 
-    def broadcast(self, nodes):
+    def broadcast_state(self, nodes):
         box = control(nodes, "broadcast_checkbox")
         require(chrome(box) == self.broadcast_label() and self.visible(box))
         raw = json.loads(self.cli("dump", "ui", "--format", "raw")["rawData"])
-        self.unchecked(
-            one(
-                n
-                for n in walk(raw["hierarchy"])
-                if n.get("resource-id") == box["identifier"]
-            )
+        item = one(
+            n
+            for n in walk(raw["hierarchy"])
+            if n.get("resource-id") == box["identifier"]
         )
+        require(item.get("checkable") is True and type(item.get("checked")) is bool)
+        return item["checked"]
+
+    def broadcast(self, nodes):
+        expected = self.req.get("reply_broadcast") is True and getattr(
+            self, "broadcast_enabled", False
+        )
+        require(self.broadcast_state(nodes) is expected)
+
+    def enable_broadcast(self):
+        require(
+            isinstance(self, Channel)
+            and self.req.get("reply_broadcast") is True
+            and self.req.get("thread_ts")
+            and self.thread_bound == self.req["thread_ts"]
+        )
+        nodes = self.view()
+        self.parent_complete(nodes)
+        require(self.broadcast_state(nodes) is False)
+        self.tap(control(nodes, "broadcast_checkbox"))
+        self.broadcast_enabled = True
+        self.broadcast(self.view())
 
     def back(self):
         self.view()
@@ -1076,6 +1113,7 @@ class SelfDM(NativeComposer, Android):
 
     def bind(self, req, p):
         self.req, self.p = req, p
+        self.broadcast_enabled = False
         self.verified_own = None
         self.by_timestamp = False
         require(
@@ -1545,7 +1583,11 @@ class SelfDM(NativeComposer, Android):
         if self.req.get("thread_ts"):
             self.attest()
             self.open_thread(readback=True)
-            return self.confirm_reply(self.view())
+            require(self.confirm_reply(self.view()))
+            if self.req.get("reply_broadcast"):
+                require(self.channel_reply_url() == self.receipt["permalink"])
+                self.receipt["broadcast_confirmed"] = True
+            return True
         else:
             text = self.req["text"] + (" (edited)" if self.req.get("ts") else "")
             if isinstance(self, Channel) and not self.req.get("ts"):
@@ -1570,6 +1612,21 @@ class Channel(SelfDM):
 
     def title(self):
         return self.p["channel"]
+
+    def channel_reply_url(self):
+        self.hide_keyboard()
+        u = self.view()
+        self.thread_context(u)
+        self.empty(u)
+        self.back()
+        u = self.reveal_long_message(self.view(), False)
+        listing = control(u, "messages_list")
+        row = self.delivered(walk([listing]), self.req["text"], channel_view=u)
+        body = control(walk([row]), "msg_text")
+        self.press_message(body, u, "messages_list")
+        url = self.copy_message_url(True)
+        self.header(self.view())
+        return url
 
     def resolve_parent(self, history=False, *, current_only=False):
         p = self.p
@@ -1610,7 +1667,11 @@ class Channel(SelfDM):
                 if text in checked:
                     continue
                 checked.add(text)
-                if self.link(text) == target:
+                try:
+                    stamp = self.link(text)
+                except ThreadReply:
+                    continue
+                if stamp == target:
                     self.by_timestamp = True
                     self.p = dict(p, anchor=text, anchor_ts=target)
                     return

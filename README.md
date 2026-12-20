@@ -78,3 +78,22 @@ Use `--preview < request.json` to inspect the normalized write and attachment
 sizes locally. This prints sensitive content to your terminal, not an approval.
 
 For native headings, channel anchors by timestamp, and operator-only probes, see [the operator guide](docs/operator.md#channel-anchors-and-candidate-calibration).
+
+### Optional tools and broadcast replies
+
+- Set `WAYDROID_SLACK_PREVIEW=1` for `slack_preview_message`. Supply the
+  same arguments as a send. It returns display text, mention IDs, links,
+  headings and the broadcast flag. It does not read files, persist a draft,
+  verify recipients, or authorize a send.
+- Set `WAYDROID_SLACK_THREAD_TITLE=demo` for `slack_read_visible_thread`
+  on an already open thread in demo. Optional query (literal substring)
+  and author (exact display name) filters apply only to visible replies.
+  It never navigates. Results are partial and untrusted. A title is **not**
+  a workspace or user ID. Do not enable on a shared or sensitive device.
+- To share a thread reply in its channel, explicitly approve
+  `reply_broadcast: true` in the send arguments. It changes the digest.
+  Omission and false are equivalent. One tap, not two posts. A confirmed
+  broadcast requires the same fresh reply permalink on both surfaces.
+  Missing proof means unknown: reconcile with identical arguments, never resend.
+
+See [capability comparison](docs/parity.md) for differences from Slack's MCP.
