@@ -76,3 +76,5 @@ unavailable or no rows. This build has synthetic UI coverage, not device qualifi
 
 Use `--preview < request.json` to inspect the normalized write and attachment
 sizes locally. This prints sensitive content to your terminal, not an approval.
+
+For native headings, channel anchors by timestamp, and operator-only probes, see [the operator guide](docs/operator.md#channel-anchors-and-candidate-calibration).

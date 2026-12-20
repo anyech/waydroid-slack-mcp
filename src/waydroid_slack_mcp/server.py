@@ -52,6 +52,11 @@ schemas = {
     SEND: schema(
         {
             **common,
+            "bold_headings": {
+                "type": "boolean",
+                "const": True,
+                "description": "With native=true, format standalone *heading* lines using the calibrated bold control.",
+            },
             "permalink": {
                 "type": "string",
                 "description": "Parent post URL, never broadcast",
@@ -184,9 +189,17 @@ def normalize(name, args):
         and re.search(r"[\x00-\x09\x0b-\x1f]|<[@!#]|@\w", args["message"])
     ):
         raise ValueError()
+    if args.get("bold_headings") and not args.get("native"):
+        raise ValueError()
     if args.get("native"):
         markup = args["message"]
-        args = dict(args, native=markup, message="".join(x[1] for x in parse(markup)))
+        args = dict(
+            args,
+            native=markup,
+            message="".join(
+                x[1] for x in parse(markup, args.get("bold_headings", False))
+            ),
+        )
     return {
         k: v
         for k, v in args.items()
@@ -354,10 +367,81 @@ def main():
         action="store_true",
         help="Offline smoke test, dependency report and client config",
     )
+    mode.add_argument(
+        "--locate-anchor",
+        action="store_true",
+        help="Verify own channel post by timestamp; never compose",
+    )
+    mode.add_argument(
+        "--calibrate-members",
+        action="store_true",
+        help="Probe handles in an exclusive private channel; may sync temporary drafts",
+    )
     args = parser.parse_args()
     if args.setup:
         checks = asyncio.run(asyncio.wait_for(check(), timeout=20))
         args.client_config = True
+    if args.locate_anchor or args.calibrate_members:
+        ui = None
+        reason = "invalid_profile"
+        try:
+            packet = json.load(sys.stdin)
+            p = packet["profile"]
+            if (
+                p["mode"] != "channel"
+                or p.get("auto_open") is not True
+                or "anchor" in p
+                or p.get("first_post")
+            ):
+                raise ValueError()
+            if args.calibrate_members and (
+                not p.get("private") or packet.get("allow_temporary_input") is not True
+            ):
+                raise ValueError()
+            reason = "device_busy"
+            with locked(STATE):
+                reason = "device_unavailable"
+                ui = Channel()
+                ui.bind(
+                    {"channel_id": p["channel_id"]},
+                    p
+                    | {
+                        "repair_session": False,
+                        "start_session": False,
+                        "reconnect_serial": False,
+                    },
+                )
+                if p.get("team"):
+                    ui.ensure_target()
+                reason = "keyboard_obstructed"
+                ui.hide_keyboard()
+                reason = "anchor_not_verified"
+                ui.resolve_parent(history=True, current_only=args.calibrate_members)
+                result = {
+                    "channel_id": p["channel_id"],
+                    "anchor_ts": p["anchor_ts"],
+                    "permalink": ui.observed_url,
+                }
+                if args.calibrate_members:
+                    reason = "candidate_unavailable_check_draft"
+                    result["members"] = ui.calibrate(packet["handles"])
+            print(json.dumps(result, ensure_ascii=False))
+        except Exception:  # noqa: BLE001 — never print UI content
+            issue = getattr(ui, "issue", None)
+            if issue in (
+                "target_not_verified",
+                "parent_not_visible",
+                "viewport_obstructed",
+                "adb_unavailable",
+                "adb_unauthorized",
+                "android_locked_or_asleep",
+                "slack_background",
+                "waydroid_link_failed",
+                "device_in_use",
+            ):
+                reason = issue
+            sys.exit(json.dumps({"status": "unavailable", "reason": reason}))
+        return
     if args.doctor:
         print(json.dumps(doctor(DEFAULT_CLI)))
         return

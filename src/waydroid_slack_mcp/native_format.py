@@ -5,13 +5,22 @@ import time
 from urllib.parse import urlsplit
 
 
-def parse(text):
+def parse(text, headings=False):
     parts = []
     if re.search(r"[\x00-\x09\x0b-\x1f\x7f\u202a-\u202e\u2066-\u2069]", text):
         raise ValueError()
     for item in re.findall(r"<[^<>]*>|[^<>]+|[<>]", text):
         if not item.startswith("<") and ">" not in item and "@" not in item:
-            parts.append(("text", item, ""))
+            if not headings:
+                parts.append(("text", item, ""))
+            else:
+                for index, piece in enumerate(re.split(r"(?m)(^\*[^*\n]+\*$)", item)):
+                    if piece:
+                        parts.append(
+                            ("heading", piece[1:-1], "")
+                            if index % 2
+                            else ("text", piece, "")
+                        )
             continue
         match = re.fullmatch(
             r"<(@[UW][A-Z0-9]{7,}|https://[^<>|\s@\\]+)\|([^<>|@\n]{1,120})>", item
@@ -42,6 +51,16 @@ def parse(text):
                 raise ValueError()
         if kind == "link" and len(title) < 2:
             raise ValueError()
+    if headings:
+        if not any(k == "heading" for k, _, _ in parts):
+            raise ValueError()
+        for i, (kind, title, _) in enumerate(parts):
+            if kind == "heading" and (
+                not title.strip()
+                or (i and not parts[i - 1][1].endswith("\n"))
+                or (i + 1 < len(parts) and not parts[i + 1][1].startswith("\n"))
+            ):
+                raise ValueError()
     return parts
 
 
@@ -60,9 +79,8 @@ class NativeComposer:
                 return False
             children = list(walk([row]))
             return (
-                label(control(children, "text_primary")) == name
-                and label(control(children, "text_secondary")) == handle
-            )
+                name is None or label(control(children, "text_primary")) == name
+            ) and label(control(children, "text_secondary")) == handle
 
         return one(n for n in nodes if match(n))
 
@@ -111,7 +129,57 @@ class NativeComposer:
         self.adb("shell", "input keyevent KEYCODE_DEL")
         time.sleep(0.35)
 
-    def insert_mention(self, handle, identity):
+    def calibrate(self, handles):
+        from .android import require
+
+        require(
+            isinstance(handles, dict)
+            and 1 <= len(handles) <= 8
+            and len(set(handles.values())) == len(handles)
+        )
+        for uid, handle in handles.items():
+            require(
+                re.fullmatch(r"[UW][A-Z0-9]{7,}", uid)
+                and re.fullmatch(r"[a-z0-9_.-]{1,80}", handle)
+            )
+            require(handle not in ("here", "channel", "everyone"))
+        result = {}
+        for uid, handle in handles.items():
+            u = self.view()
+            self.header(u)
+            require(self.solo_channel(u))
+            self.empty(u)
+            field = self.field(u)
+            require(not field["text"])
+            if not field.get("focused"):
+                self.tap(field)
+            require(self.editor("").get("focused"))
+            self.prefix = ""
+            try:
+                name = self.probe_name(handle)
+                require(name)
+                result[uid] = {"handle": handle, "name": name}
+            finally:
+                u = self.view()
+                self.header(u)
+                require(self.solo_channel(u))
+                field = self.field(u)
+                if field["text"]:
+                    require(
+                        field.get("focused") and field["text"] in ("@", "@" + handle)
+                    )
+                    self.fill("")
+                self.empty(self.view())
+                require(self.field(self.view())["text"] == "")
+        return result
+
+    def probe_name(self, handle):
+        from .android import control, label, walk
+
+        row = self.mention_row(handle, None)
+        return label(control(walk([row]), "text_primary"))
+
+    def mention_row(self, handle, name):
         from .android import label, require, walk
 
         if any(label(n) == "Dismiss formatting toolbar" for n in self.view()):
@@ -126,18 +194,49 @@ class NativeComposer:
         for attempt in range(5):
             nodes = list(walk(self.cli("dump", "ui", "--full")["elements"]))
             try:
-                row = self.candidate(nodes, identity["name"], handle)
+                row = self.candidate(nodes, name, handle)
                 break
             except ValueError:
                 if attempt == 4:
                     raise
                 time.sleep(0.35)
+        return row
+
+    def insert_mention(self, handle, identity):
+        from .android import require
+
+        row = self.mention_row(handle, identity["name"])
         r = row["rect"]
         require(self.foreground() == "com.Slack")
         self.adb(
             "shell", f"input tap {r['x'] + r['width'] // 2} {r['y'] + r['height'] // 2}"
         )
         time.sleep(0.7)
+
+    def expand_link_editor(self, nodes, expected):
+        from .android import control, require
+
+        if self.req.get("thread_ts") and not any(
+            x.get("identifier") == "com.Slack:id/broadcast_checkbox" for x in nodes
+        ):
+            self.parent(nodes)
+            field = control(nodes, "message_input_field")
+            require(
+                not field.get("focused")
+                and field.get("text") == expected
+                and self.visible(field)
+            )
+            self.tap(field)
+            nodes = self.view()
+            if any(
+                x.get("identifier") == "android:id/suggestionWindowContainer"
+                for x in nodes
+            ):
+                self.back()
+                nodes = self.view()
+            require(control(nodes, "message_input_field").get("text") == expected)
+            self.broadcast(nodes)
+        return nodes
 
     def insert_link(self, title, target, expected):
         from .android import control, exact, label, one, require
@@ -166,12 +265,13 @@ class NativeComposer:
             )
         )
         time.sleep(1)
-        u = self.view()
+        u = self.expand_link_editor(self.view(), expected)
         if any(label(n) == "Remove unfurl" for n in u):
             require(control(u, "message_input_field")["text"] == expected)
             if self.req.get("thread_ts"):
                 self.broadcast(u)
             self.tap(exact(u, "Remove unfurl"))
+            self.expand_link_editor(self.view(), expected)
         e = self.editor(expected)
         if not e.get("focused"):
             self.tap(e)
@@ -179,9 +279,12 @@ class NativeComposer:
         self.adb("shell", "input keycombination KEYCODE_CTRL_LEFT KEYCODE_MOVE_END")
         self.adb("shell", "input keyevent KEYCODE_DPAD_LEFT KEYCODE_DPAD_LEFT")
         time.sleep(0.4)
+        if any(label(n) == "Show formatting" for n in self.view()):
+            self.action("Show formatting")
         self.action("Selected, Link text formatting")
         require(label(control(self.view(), "url")) == target)
         self.back()
+        self.expand_link_editor(self.view(), expected)
         e = self.editor(expected)
         if not e.get("focused"):
             self.tap(e)
@@ -189,11 +292,39 @@ class NativeComposer:
         self.adb("shell", "input keycombination KEYCODE_CTRL_LEFT KEYCODE_MOVE_END")
         time.sleep(0.3)
 
+    def insert_heading(self, title):
+        from .android import label, one, require
+
+        name = self.p.get("bold_label")
+        require(name in ("Bold", "Bold text formatting"))
+        if any(label(n) == "Show formatting" for n in self.view()):
+            self.action("Show formatting")
+
+        def toggle(selected):
+            button = one(
+                n
+                for n in self.view()
+                if label(n) in (name, "Selected, " + name)
+                and self.visible(n)
+                and n.get("clickable") is not False
+            )
+            require(label(button) == ("Selected, " if selected else "") + name)
+            return button
+
+        self.tap(toggle(False))
+        toggle(True)
+        require(self.editor(self.prefix).get("focused"))
+        self.append_text(title)
+        require(self.editor(self.prefix + title).get("focused"))
+        self.tap(toggle(True))
+        toggle(False)
+        self.action("Dismiss formatting toolbar")
+
     def compose(self):
         from .android import label, require
 
         self.native_proof = None
-        parts = parse(self.req["native"])
+        parts = parse(self.req["native"], self.req.get("bold_headings", False))
         require(
             (not self.req.get("ts") or self.p.get("replace_plain") is True)
             and "".join(x[1] for x in parts) == self.req["text"]
@@ -210,12 +341,15 @@ class NativeComposer:
             if (
                 kind == "text"
                 and i
-                and parts[i - 1][0] != "text"
+                and parts[i - 1][0] in ("mention", "link")
                 and title.startswith(" ")
             ):
                 title = title[1:]  # Reuse exactly one automatic space.
             require(self.editor(self.prefix).get("focused"))
-            if kind == "text":
+            if kind == "heading":
+                self.insert_heading(title)
+                self.prefix += title
+            elif kind == "text":
                 if title:
                     self.append_text(title)
                 self.prefix += title
@@ -255,8 +389,7 @@ class NativeComposer:
 
         from .android import exact, require
 
-        require(self.visible(row))
-        self.tap(row, True)
+        self.press_message(row, self.view(), "replies_list")
         u = self.view()
         exact(u, "Edit message")
         marker = os.urandom(12).hex()

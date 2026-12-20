@@ -116,3 +116,35 @@ operator inspection. Never mint another grant to retry an uncertain send.
 Two directed probes must agree. Fresh boots and unresolved submissions
 prevent rebuilding. The attempt is recorded before stopping the session;
 do not delete the record or change approval IDs to force a second attempt.
+
+### Channel anchors and candidate calibration
+
+For a new channel post with an older anchor, set `auto_open: true`,
+`anchor_author` to your own display name and `anchor_ts` to your verified
+post timestamp. Omit `anchor`. For a reply to your own post, omit both
+anchor fields (keep anchor_author); pass thread_ts or permalink in the
+request. Set private=true for private channels. The adapter looks through
+up to nine screens, six candidates per screen, for an editable permalink
+with the exact host, channel and timestamp. It checks the parent again
+inside the thread. Group channels require a visible author. Omit an unknown
+team instead of guessing; open the target channel yourself in that case.
+A no-team post stays in-channel for fresh link verification.
+
+Use the following operator commands only in an authorized session:
+- `waydroid-slack-mcp --locate-anchor < locate.json` accepts an object
+  containing the channel profile under `profile`, with anchor_ts and no
+  anchor text. It navigates, may mark posts read and overwrites the clipboard.
+- `waydroid-slack-mcp --calibrate-members < probe.json` also requires
+  `"allow_temporary_input":true` and a `handles` object mapping verified
+  Slack user IDs to usernames without @. Only use a private solo channel
+  with an empty composer and a current-page anchor. The probe types transient
+  text and may sync drafts. It does not select or send. Check for residual
+  drafts if interrupted. The returned members map reflects UI names, not
+  proof of account IDs. Recheck mappings in the target workspace.
+
+For bold headings, set native=true and bold_headings=true in send arguments;
+put each *heading* on a line by itself. Calibrate profile.bold_label
+("Bold text formatting" or "Bold"). Bullets and indentation are literal
+characters. Never infer formatting from plain-text readback. A long message
+may need the author scrolled into view. If confirmation fails, retain the
+original grant and request and reconcile; never send again to test delivery.

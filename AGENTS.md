@@ -36,3 +36,5 @@ Default to plain text (1–5000 characters, not blank). No email-like @word toke
 ## Changing the repository
 
 Use `uv sync --locked`. Run the test commands in [README](README.md) and the no-device check. Keep examples synthetic. Do not run smoke_stdio.py by default: it touches the live Android UI. Do not publish or deploy from a test task.
+
+Use bold_headings only for calibrated native sends. Never run --calibrate-members as a read-only check: it types temporary text. Do not guess a missing team ID.
