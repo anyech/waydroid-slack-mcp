@@ -385,6 +385,7 @@ class Transport(unittest.TestCase):
 
     def setUp(self):
         self.ui = Channel()
+        self.ui.reserve_repair = Mock()
         self.ui.unlocked = Mock()
         self.ui.adb = Mock(return_value="1")
         self.state = ""
@@ -402,11 +403,21 @@ class Transport(unittest.TestCase):
         if cmd == ("adb", "devices"):
             return self.serial + "\t" + self.state if self.state else ""
         if cmd == ("adb", "connect", self.serial):
+            attempts = self.calls.count(cmd)
+            if getattr(self, "recover_at", 0) == attempts:
+                self.state = "device"
+                return "connected"
             if hasattr(self, "error"):
                 raise self.error
             return getattr(self, "result", "No route to host")
-        if cmd[:2] == ("ip", "neigh"):
-            return self.ip + " FAILED" if self.failed else self.ip + " STALE"
+        if cmd[:2] == ("ip", "route"):
+            return self.ip + " dev waydroid0 src 192.168.240.1"
+        if cmd[:3] == ("ip", "-j", "neigh"):
+            import json
+
+            return json.dumps(
+                [{"dst": self.ip, "state": ["FAILED" if self.failed else "STALE"]}]
+            )
         if cmd[:3] == ("systemctl", "--user", "is-active"):
             return "active"
         if cmd == ("waydroid", "session", "stop"):
@@ -419,7 +430,7 @@ class Transport(unittest.TestCase):
                 if hasattr(self, "changed")
                 else Transport.status
             )
-            self.state = "device"
+            self.state = "" if hasattr(self, "recover_at") else "device"
             return ""
         raise AssertionError(cmd)
 
@@ -482,3 +493,42 @@ class Transport(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.ui.reconcile({"channel_id": p["channel_id"]}, p)
         self.assertEqual(self.stops, 0)
+
+    def test_transient_loss(self):
+        self.recover_at = 2
+        self.ui.connect(**self.profile)
+        self.assertEqual(self.stops, 0)
+
+    def test_delayed_adb(self):
+        self.recover_at = 4
+        self.ui.connect(**self.profile)
+        self.assertEqual(self.stops, 1)
+        self.ui.reserve_repair.assert_called_once()
+
+    def test_wrong_serial_already_online(self):
+        self.state = "device"
+        with self.assertRaises(ValueError):
+            self.ui.connect(**(self.profile | {"recover": "192.168.240.3:5555"}))
+        self.ui.unlocked.assert_not_called()
+
+
+class RecoveryLedger(Fixture):
+    def test_unresolved_and_repeat(self):
+        self.grant["profile"] = {"repair_session": True}
+
+        def prepare(*args):
+            self.ui.reserve_repair()
+            self.ui.calls.append("rebuild")
+            return False
+
+        self.ui.prepare = prepare
+
+        def run():
+            return execute(self.req, self.grant, self.root, self.root, self.ui)
+
+        (self.root / "other.pending").write_text("x")
+        self.assertEqual(run()["reason"], "recovery_pending")
+        (self.root / "other.done").write_text("x")
+        run()
+        run()
+        self.assertEqual(self.ui.calls, ["rebuild"])

@@ -113,3 +113,6 @@ checks or reconciliation. It requires a failed targeted connection reporting
 slack-mcp-session.service and display wayland-mcp. Keep it off for shared
 devices. A changed IP, authentication prompt or failed recovery requires
 operator inspection. Never mint another grant to retry an uncertain send.
+Two directed probes must agree. Fresh boots and unresolved submissions
+prevent rebuilding. The attempt is recorded before stopping the session;
+do not delete the record or change approval IDs to force a second attempt.

@@ -59,15 +59,15 @@ def command(*args, env=None):
 class Android:
     channel_pattern = r"D[A-Z0-9]{7,}"
 
-    def await_boot(self):
+    def await_boot(self, reconnect=False):
         self.issue = "android_starting"
-        for _ in range(40):
-            if (
-                self.transport()
-                and self.adb("shell", "getprop sys.boot_completed").strip() == "1"
-            ):
-                self.issue = None
-                return
+        for attempt in range(40):
+            if self.transport():
+                if self.adb("shell", "getprop sys.boot_completed").strip() == "1":
+                    self.issue = None
+                    return
+            elif reconnect and attempt in (0, 6, 16):
+                self.reconnect()
             time.sleep(0.5)
         raise ValueError("Android startup timed out")
 
@@ -89,13 +89,29 @@ class Android:
 
     def link_failed(self, ip):
         try:
-            row = command("ip", "neigh", "show", "to", ip, "dev", "waydroid0")
-        except (OSError, sp.SubprocessError):
+            rows = json.loads(
+                command("ip", "-j", "neigh", "show", "to", ip, "dev", "waydroid0")
+            )
+        except (OSError, sp.SubprocessError, ValueError):
             return False
-        if row.split() == [ip, "FAILED"]:
+        if (
+            len(rows) == 1
+            and rows[0].get("dst") == ip
+            and rows[0].get("state") == ["FAILED"]
+        ):
             self.issue = "waydroid_link_failed"
             return True
         return False
+
+    def reconnect(self):
+        try:
+            result = command("adb", "connect", self.serial)
+        except sp.CalledProcessError as exc:
+            result = (exc.output or b"").decode(errors="replace")
+        if re.search("unauthorized|authenticat|denied", result, re.IGNORECASE):
+            self.issue = "adb_unauthorized"
+            raise ValueError(self.issue)
+        return result
 
     def connect(self, *, recover=False, boot=False, repair=False):
         status = command("waydroid", "status")
@@ -107,6 +123,7 @@ class Android:
             raise ValueError()
         ip = str(ipaddress.IPv4Address(match.group(1)))
         self.serial = ip + ":5555"
+        require(not recover or recover == self.serial)
         if not self.transport():
             if recover != self.serial:
                 self.link_failed(ip)
@@ -115,28 +132,31 @@ class Android:
                 ipaddress.IPv4Address(ip).is_private
                 and not ipaddress.IPv4Address(ip).is_loopback
             )
-            try:
-                result = command("adb", "connect", self.serial)
-            except sp.CalledProcessError as exc:
-                result = (exc.output or b"").decode(errors="replace")
-            if re.search("unauthorized|authenticat|denied", result, re.IGNORECASE):
-                self.issue = "adb_unauthorized"
-                raise ValueError(self.issue)
-            if not self.transport():
-                if self.link_failed(ip):
-                    require(boot and repair and "No route to host" in result)
-                    self.issue = "session_recovery_failed"
-                    ensure_session(command, rebuild=ip)
-                    status = command("waydroid", "status")
-                    match = re.search(r"IP address:\s*([0-9.]+)", status)
-                    require(match and match[1] == ip)
-                    if not self.transport():
-                        command("adb", "connect", self.serial)
-                elif not boot:
-                    raise ValueError(self.issue)
+            for attempt in range(2):
+                result = self.reconnect()
+                if self.transport() or not self.link_failed(ip):
+                    break
+                if not (boot and repair and "No route to host" in result):
+                    break
+                require(
+                    command("ip", "route", "get", ip).split()[:3]
+                    == [ip, "dev", "waydroid0"]
+                )
+                if attempt == 0:
+                    time.sleep(4)
+                    if self.transport():
+                        break
+            else:
+                ensure_session(command, rebuild=ip, reserve=self.reserve_repair)
+                match = re.search(
+                    r"IP address:\s*([0-9.]+)", command("waydroid", "status")
+                )
+                require(match and match[1] == ip)
+            if not boot:
+                require(self.transport())
             self.issue = None
         if boot:
-            self.await_boot()
+            self.await_boot(reconnect=recover == self.serial)
         self.env = dict(
             os.environ,
             MOBILECLI_DEVICE=self.serial,
@@ -986,14 +1006,15 @@ class SelfDM(NativeComposer, Android):
             req["channel_id"] == p["channel_id"]
             and re.fullmatch(self.channel_pattern, req["channel_id"])
         )
+        running = False
         if p.get("start_session") is True:
             self.issue = "session_start_unavailable"
-            ensure_session(command)
+            running = ensure_session(command)
             self.issue = None
         self.connect(
             recover=p.get("reconnect_serial"),
             boot=p.get("start_session") is True,
-            repair=p.get("repair_session") is True,
+            repair=running and p.get("repair_session") is True,
         )
         self.size = tuple(
             map(

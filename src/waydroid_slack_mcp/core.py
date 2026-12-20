@@ -132,6 +132,22 @@ def execute(req, grant, root, state, ui):
                 return {"status": "unknown", "reason": "reconcile_before_retry"}
             if not check_expiry(grant):
                 return reject("approval_expired")
+
+            def reserve_repair():
+                ui.issue = "recovery_pending"
+                if any(
+                    not p.with_suffix(".done").exists() for p in state.glob("*.pending")
+                ):
+                    raise ValueError()
+                ui.issue = "approval_expired"
+                if not check_expiry(grant):
+                    raise ValueError()
+                ui.issue = "recovery_already_attempted"
+                durable(pending.with_suffix(".repair"), fingerprint)
+                ui.issue = "session_recovery_failed"
+
+            if grant["profile"].get("repair_session") is True:
+                ui.reserve_repair = reserve_repair
             start = time.monotonic_ns()
             if not ui.prepare(req, grant["profile"], files):
                 return reject("preflight_failed_check_draft")
