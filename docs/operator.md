@@ -148,3 +148,19 @@ put each *heading* on a line by itself. Calibrate profile.bold_label
 characters. Never infer formatting from plain-text readback. A long message
 may need the author scrolled into view. If confirmation fails, retain the
 original grant and request and reconcile; never send again to test delivery.
+
+## Optional local attachment staging
+
+On the host running the server, before preview or approval:
+
+```sh
+uv run --locked waydroid-slack-mcp --stage-file note.txt < ./note.txt
+```
+
+This reads up to 8 MiB per file (HTML, PDF, Markdown, TXT or PNG) and
+returns the local name, byte count and SHA-256. Use a private outbox.
+Existing names are never overwritten. Only stage trusted content; the
+extension is checked, not the file format. Reference the same filename in
+the request and use --preview before approval. Keep the file for recovery
+until the operation is resolved. Staging does not contact Slack or Android,
+authorize a message, generate a Slack file ID, or upload a private file.

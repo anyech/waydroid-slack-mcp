@@ -43,3 +43,18 @@ Never add reply_broadcast unless explicitly approved. If a broadcast is
 unknown, keep the original arguments and reconcile; never post a copy.
 Preview is local only. Visible thread results exclude off-screen replies,
 may omit authors, and are not proof of workspace or user identity.
+
+slack_stage_draft is a separate approved write, not preview or permission to
+send. It may show typing and sync text. Stop on draft_staged. On draft_unknown
+or timeout wait for completion, then use slack_check_draft once with the
+same arguments and grant if copying the anchor link is allowed. Otherwise
+request manual inspection. Do not retry or reconcile as a send.
+
+Use Waydroid and native Android Slack exclusively. Official Slack MCP is a
+public documentation reference only. Never connect to it, collect its tool
+list, use a Slack API fallback or require a developer sandbox. Validate
+real behavior only within authorized device and workspace boundaries.
+
+For slack_schedule_message require explicit approval of destination, body,
+time and immediate-send risk. Never substitute an ordinary send. Scheduled
+is not delivered; on schedule_unknown or timeout stop for manual inspection.

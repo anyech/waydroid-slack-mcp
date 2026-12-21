@@ -7,6 +7,9 @@ import os
 import re
 import stat
 import time
+import tempfile
+
+from .scheduling import plan, schedule
 from contextlib import contextmanager
 
 
@@ -19,12 +22,47 @@ def digest(req, files):
     return sha(json.dumps(body, sort_keys=True, separators=(",", ":")).encode())
 
 
+class DeviceBusy(BlockingIOError):
+    """The shared Waydroid lease is already held."""
+
+
 @contextmanager
 def locked(root):
     root.mkdir(mode=0o700, exist_ok=True, parents=True)
     with (root / "device.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise DeviceBusy() from exc
         yield
+
+
+def validate_filename(name):
+    if not re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9._-]{0,109}\.(html|pdf|md|txt|png)", name):
+        raise ValueError()
+
+
+def read_attachment(stream):
+    limit = 8 * 1024**2
+    data = stream.read(limit + 1)
+    if not 0 < len(data) <= limit:
+        raise ValueError()
+    return data
+
+
+def stage_file(root, name, stream):
+    """Publish a complete, private local attachment without replacing any entry."""
+    validate_filename(name)
+    data = read_attachment(stream)
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if root.is_symlink() or root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o022:
+        raise ValueError()
+    with tempfile.NamedTemporaryFile(dir=root, prefix=".stage-") as out:
+        out.write(data)
+        out.flush()
+        os.fsync(out.fileno())
+        os.link(out.name, root / name)
+    return dict(status="staged_local", name=name, bytes=len(data), sha256=sha(data))
 
 
 def attachments(root, names):
@@ -32,18 +70,12 @@ def attachments(root, names):
         raise ValueError()
     result = {}
     for name in names:
-        if not re.fullmatch(
-            r"[a-zA-Z0-9_-][a-zA-Z0-9._-]{0,109}\.(html|pdf|md|txt|png)", name
-        ):
-            raise ValueError()
+        validate_filename(name)
         fd = os.open(root / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as f:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise ValueError()
-            data = f.read(8 * 1024**2 + 1)
-            if not 0 < len(data) <= 8 * 1024**2:
-                raise ValueError()
-            result[name] = data
+            result[name] = read_attachment(f)
     return result
 
 
@@ -87,7 +119,15 @@ def confirmed(done, fingerprint, ui=None, source=None):
             result.update({k: observed[k] for k in ("message_ts", "permalink")})
             if observed.get("broadcast_confirmed") is True:
                 result["broadcast_confirmed"] = True
-            if not path.exists():
+            if path.exists():
+                # The process may have died between durable receipt and done.
+                saved = json.loads(path.read_text())
+                if saved["digest"] != fingerprint or any(
+                    saved.get(k) != result.get(k)
+                    for k in ("message_ts", "permalink", "broadcast_confirmed")
+                ):
+                    return {"status": "unknown", "reason": "receipt_conflict"}
+            else:
                 durable(path, json.dumps(dict(result, digest=fingerprint)))
         durable(done, fingerprint)
     return result
@@ -99,6 +139,14 @@ def execute(req, grant, root, state, ui):
 
     if not grant:
         return reject("approval_required")
+    scheduled = "post_at" in req
+    pending_schedule = {"status": "schedule_unknown", "reason": "inspect_schedule_do_not_retry"}
+    canvas = "canvas_pin" in req
+    draft = canvas or req.get("stage_draft") is True
+    observed = "canvas_observed" if canvas else "draft_staged"
+    draft_unknown = {"status": "draft_unknown", "reason": "inspect_composer_do_not_retry"}
+    if canvas:
+        draft_unknown = {"status":"canvas_unknown","reason":"inspect_canvas_do_not_retry"}
     uncertain = False
     try:
         with locked(state):
@@ -132,10 +180,26 @@ def execute(req, grant, root, state, ui):
                     and done.exists()
                     and done.read_text() == fingerprint
                 ):
+                    if draft:
+                        return {"status": observed, "replayed": True}
+                    if scheduled:
+                        return {"status": "scheduled", "post_at": req["post_at"], "replayed": True}
                     return confirmed(done, fingerprint)
+                if scheduled:
+                    return pending_schedule
+                if draft:
+                    return draft_unknown
                 return {"status": "unknown", "reason": "reconcile_before_retry"}
             if not check_expiry(grant):
                 return reject("approval_expired")
+
+            if scheduled:
+                try:
+                    profile = grant["profile"]
+                    zone_args = {"timezone": profile["schedule_timezone"]} if "schedule_timezone" in profile else {}
+                    plan(req["post_at"], time.time(), **zone_args)
+                except ValueError:
+                    return reject("unsupported_schedule_time")
 
             def reserve_repair():
                 ui.issue = "recovery_pending"
@@ -153,6 +217,21 @@ def execute(req, grant, root, state, ui):
             if grant["profile"].get("repair_session") is True:
                 ui.reserve_repair = reserve_repair
             start = time.monotonic_ns()
+            if draft:
+                def reserve_draft():
+                    nonlocal uncertain
+                    if not check_expiry(grant):
+                        raise ValueError()
+                    durable(pending, fingerprint)
+                    uncertain = True
+
+                if canvas:
+                    ui.deadline = grant.get("expires_at")
+                ui.reserve_draft = reserve_draft
+                if not ui.prepare(req, grant["profile"], files) or not uncertain:
+                    return draft_unknown if uncertain else reject("preflight_failed_check_draft")
+                durable(done, fingerprint)
+                return {"status": observed, "evidence": "editor_only" if canvas else "composer_only"}
             if not ui.prepare(req, grant["profile"], files):
                 return reject("preflight_failed_check_draft")
             if req.get("reply_broadcast"):
@@ -170,6 +249,11 @@ def execute(req, grant, root, state, ui):
             ui.started_us = ui.native_since = stamp
             ready = time.monotonic_ns()
             ui.deadline = grant.get("expires_at")
+            if scheduled:
+                if schedule(ui, req["post_at"], ui.deadline, **zone_args) is not True:
+                    return pending_schedule
+                durable(done, fingerprint)
+                return {"status": "scheduled", "post_at": req["post_at"], "evidence": "native_schedule_banner"}
             ui.submit()
             sent = time.monotonic_ns()
             verified = ui.verify()
@@ -191,6 +275,10 @@ def execute(req, grant, root, state, ui):
     except Exception:  # noqa: BLE001 — transport failures must never expose a draft or invite retry
         if not uncertain:
             return reject(getattr(ui, "issue", None) or "preflight_failed_check_draft")
+    if scheduled:
+        return pending_schedule
+    if draft:
+        return draft_unknown
     return {"status": "unknown", "reason": "reconcile_before_retry"}
 
 
@@ -200,7 +288,12 @@ def reconcile(req, grant, root, state, ui):
     def reject(reason):
         return {"status": "reconcile_unavailable", "reason": reason}
 
-    unknown = {"status": "unknown", "reason": "reconcile_before_retry"}
+    draft = req.get("stage_draft") is True
+    unknown = ({"status": "draft_unknown", "reason": "inspect_composer_do_not_retry"}
+               if draft else {"status": "unknown", "reason": "reconcile_before_retry"})
+    canvas = "canvas_pin" in req
+    if canvas:
+        unknown = {"status":"canvas_unknown","reason":"inspect_canvas_do_not_retry"}
     if not grant:
         return reject("approval_required")
     try:
@@ -222,10 +315,58 @@ def reconcile(req, grant, root, state, ui):
                 return reject("no_pending_submission")
             if pending.read_text().partition(":")[0] != fingerprint:
                 return reject("grant_id_conflict")
+            if canvas:
+                if done.exists():
+                    if done.read_text() != fingerprint:
+                        return unknown
+                    return {"status":"canvas_observed","replayed":True}
+                if ui.check_canvas(req, grant["profile"]) is not True:
+                    return unknown
+                durable(done, fingerprint)
+                return {"status":"canvas_observed","evidence":"editor_recheck"}
+            if "post_at" in req:
+                # .done means booked, never delivered. Only the separate receipt
+                # represents a post observed in the target channel.
+                if not done.exists() or done.read_text() != fingerprint:
+                    return {"status": "schedule_unknown", "reason": "inspect_schedule_do_not_retry"}
+                due = req["post_at"]
+                if time.time() < due:
+                    return reject("not_due")
+                path = done.with_suffix(".receipt")
+                replay = path.exists()
+                if replay:
+                    observed = json.loads(path.read_text())
+                    if observed["digest"] != fingerprint:
+                        return unknown
+                else:
+                    # fresh() uses a strict lower bound; delivery exactly at due is valid.
+                    ui.started_us = ui.native_since = due * 1000000 - 1
+                    if ui.reconcile(req, grant["profile"]) is not True:
+                        return unknown
+                    observed = ui.receipt
+                ts = observed["message_ts"]
+                url = observed["permalink"]
+                if not re.fullmatch(r"[0-9]{10}\.[0-9]{6}", ts) or not url:
+                    return unknown
+                delay = int(ts.replace(".", "")) - due * 1000000
+                if delay < 0:
+                    return unknown
+                result = dict(status="confirmed", evidence="native_ui_reconcile",
+                              post_at=due, message_ts=ts, permalink=url, delay_us=delay)
+                if not replay:
+                    durable(path, json.dumps(dict(result, digest=fingerprint)))
+                return dict(result, replayed=replay)
             if done.exists():
                 if done.read_text() == fingerprint:
+                    if draft:
+                        return {"status": "draft_staged", "replayed": True}
                     return confirmed(done, fingerprint)
                 return unknown
+            if draft:
+                if ui.check_draft(req, grant["profile"]) is not True:
+                    return unknown
+                durable(done, fingerprint)
+                return {"status": "draft_staged", "evidence": "composer_recheck"}
             stamp = pending.read_text().partition(":")[2]
             ui.started_us = ui.native_since = (
                 int(stamp) if re.fullmatch(r"[1-9][0-9]{15}", stamp) else None

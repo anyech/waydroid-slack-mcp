@@ -69,3 +69,23 @@ class SelfTest(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 a.message_ts(bad)
+
+class UntaggedSelfHeader(unittest.TestCase):
+    def test_title_only_above_list(self):
+        from waydroid_slack_mcp.android import SelfDM
+        ui = SelfDM()
+        ui.size = (780, 838)
+        ui.p = {"author": "Alex"}
+        rect = dict(x=64, y=37, width=652, height=54)
+        title = dict(type="android.widget.TextView", text="Alex (you)", rect=rect.copy())
+        bar = dict(type="android.view.View", rect=rect, children=[{}, title, {}])
+        root = dict(identifier="android:id/content", children=[bar])
+        listing = dict(identifier="com.Slack:id/messages_list", rect=dict(y=95))
+        ui.header([root, listing])
+        title["text"] = "Alex"
+        with self.assertRaises(ValueError):
+            ui.header([root, listing])
+        title["text"] = "Alex (you)"
+        rect["y"] = 101
+        with self.assertRaises(ValueError):
+            ui.header([root, listing])

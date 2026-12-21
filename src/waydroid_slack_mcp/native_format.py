@@ -67,6 +67,17 @@ def parse(text, headings=False):
 class NativeComposer:
     """English Android UI. Native content is never confirmed from labels alone."""
 
+    def composer_view(self):
+        """Dismiss only the Android spell-check popup, at most once."""
+        popup = "android:id/suggestionWindowContainer"
+        nodes = self.view()
+        if any(n.get("identifier") == popup for n in nodes):
+            self.back()
+            nodes = self.view()
+            if any(n.get("identifier") == popup for n in nodes):
+                raise ValueError("editor_obstructed")
+        return nodes
+
     def candidate(self, nodes, name, handle):
         from .android import control, label, one, walk
 
@@ -74,6 +85,7 @@ class NativeComposer:
             if (
                 row.get("identifier") != "com.Slack:id/sk_list_user_view"
                 or not row.get("clickable")
+                or not row.get("enabled", True)
                 or not self.visible(row)
             ):
                 return False
@@ -203,11 +215,16 @@ class NativeComposer:
         return row
 
     def insert_mention(self, handle, identity):
-        from .android import require
+        from .android import SLACK, require, walk
 
         row = self.mention_row(handle, identity["name"])
-        r = row["rect"]
-        require(self.foreground() == "com.Slack")
+        # A popup may vanish or reorder while the editor updates. Do not
+        # send a stale coordinate to the conversation behind it.
+        require(self.editor(self.prefix + "@" + handle).get("focused"))
+        nodes = walk(self.cli("dump", "ui", "--full")["elements"])
+        current = self.candidate(nodes, identity["name"], handle)
+        r = current["rect"]
+        require(r == row["rect"] and self.foreground() == SLACK)
         self.adb(
             "shell", f"input tap {r['x'] + r['width'] // 2} {r['y'] + r['height'] // 2}"
         )
@@ -227,13 +244,7 @@ class NativeComposer:
                 and self.visible(field)
             )
             self.tap(field)
-            nodes = self.view()
-            if any(
-                x.get("identifier") == "android:id/suggestionWindowContainer"
-                for x in nodes
-            ):
-                self.back()
-                nodes = self.view()
+            nodes = self.composer_view()
             require(control(nodes, "message_input_field").get("text") == expected)
             self.broadcast(nodes)
         return nodes

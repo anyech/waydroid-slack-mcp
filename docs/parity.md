@@ -6,16 +6,320 @@ The adapter uses the Android app, not Slack API tokens or server receipts.
 
 - **Post and reply:** existing conversations with calibrated profiles.
   Includes opt-in native formatting and one-submit channel broadcasts.
-  No channel creation, scheduled sending or guaranteed delivery.
-- **Preview:** local formatting and mention ID preview (not identity verification). No Slack-side drafts.
-- **Files:** up to four supported attachments in one message. No standalone
-  signed URL upload or remote file management.
-- **Read and search:** opt-in screen-local text, including visible replies.
-  No full history, pagination, global search, file search or workspace directory.
-  Missing results never establish absence.
-- **Reactions:** calibrated adds only. No reaction inventory, custom emoji directory, user search, channel member listing or pin management.
-- **Other surfaces:** no Canvas, Lists, To-do or Salesforce operations.
+  Experimental same-day scheduling (Pacific device-tested; Eastern, Central and Mountain offline only) (plain text only); no channel creation or guaranteed delivery.
+- **Preview:** local formatting and mention ID preview (not identity verification). Optional native plain-text staging, no confirmed server-side draft persistence.
+- **Files:** local byte staging is not a private server upload. Native
+  delivery supports up to four calibrated attachments with a message.
+  A single recent TXT fixture was checked on Android through the Files tab
+  and an independently verified post link. Metadata, stable file ID and
+  visible text matched. No general download, signed URL or remote management.
+- **History:** opt-in channel and thread scans check native links and
+  support viewport checkpoints. The tests below do not establish complete
+  coverage. A forward scan found both known replies in a two-reply thread.
+- **Search:** Android channel-scoped date search, zero matches, overlapping
+  result pages and two recent post links were exercised. Workspace-wide
+  searches remain simulated. Visible results can omit clipped rows.
+- **Directory:** the open channel's details and native link were verified
+  in a private test channel. This is not a channel directory. The real
+  member screen yielded no usable rows; member pagination is simulated.
+  User search, profile lookup and a custom emoji directory remain missing.
+- **Reactions and pins:** one actor and two different emoji tabs were
+  verified, not complete multi-user coverage. See pin restrictions below.
+- **Other surfaces:** no full Canvas, Lists, To-do or Salesforce parity.
+  Local date validation and rendering do not create or update Slack tasks.
 
 Verification: run the unittest suite and acceptance scripts with uv. Synthetic
 screens exercise the contract; they cannot establish compatibility with a
 particular workspace, mobile release, or enterprise policy.
+
+### Native channel pins: limited MCP round trip verified
+
+The [public feature list](https://docs.slack.dev/ai/slack-mcp-server/)
+distinguishes pin, unpin and list. Slack Connect excludes pin and unpin.
+The [help article](https://slack.com/help/articles/205239997-Pin-messages-and-bookmark-links)
+describes desktop menus; do not infer Android labels or availability from it.
+The scanner's operator allowlist is not Slack's Pins tab.
+
+For an approved, non-shared test channel, identify one synthetic top-level
+message by workspace, channel and native permalink. Record the initial
+pin state. Stop on ambiguity or an existing pin. With explicit authorization
+for both changes, pin once, reopen Pins and match the same permalink;
+unpin that message once and verify removal after reopening. A missing
+row in a partial list is not proof of removal. Do not toggle on timeout.
+Neither a self-DM nor a local bookmark qualifies as a channel pin.
+
+Observed on an English Android layout in a private one-member channel:
+long-press the verified message, expand More actions and scroll the sheet.
+Pin to conversation changes to Unpin from conversation. The marked row has
+a Pinned indicator. Open channel details → Pins, match author and content,
+then open the entry and verify its original permalink. This jump can show
+a history view without a composer. After unpinning, the details count
+still showed one even though the Pins list showed its explicit empty state
+and the same message menu offered Pin to conversation again. Never use
+the tab count alone to infer state or repeat a mutation.
+
+The integrated adapter also exercised two separate existing posts in one
+private solo channel. Independent reads returned both previews, then only
+the expected remaining preview twice, then the explicit empty state.
+Both original links and their unpinned indicators were checked afterwards.
+One of the four mutations needed reconciliation with the original grant;
+no mutation was retried. This is not evidence of exhaustive pagination,
+multi-member behavior or guaranteed first-call confirmation.
+
+On one Android layout the private channel header reported one member,
+but All Members showed no rows, even after switching tabs. For diagnosis
+only, run --check-layout members with WAYDROID_SLACK_MEMBERS_PROFILE
+set to {"channel":"demo"} (replace demo). A recognized blank layout
+reports member_rows_not_visible and exits nonzero. This is not a zero
+count, identity proof, or usable roster configuration. Do not reuse the
+diagnostic profile to run a server.
+
+Channel history: stop=channel_beginning means the Android list exposed a
+native introduction block with the matching channel name and explicit
+English beginning notice. Observed on a private solo channel on screen
+two of a five-screen scan. Neither this nor a repeated viewport proves
+gap-free retrieval. The adapter still reports complete=false.
+
+### Channel history checkpoint exercise (Waydroid, 2026-12-21)
+
+In a single-member test channel, five known synthetic messages were
+identified across separate observations: two scheduled posts, a broadcast
+reply with the expected parent, and two older posts. The first eight-screen
+report was lost in the test harness. A fresh checkpoint at the current
+viewport and two subsequent calls reached the native channel beginning
+without repeating the checkpoint post. The final cursor was null.
+The recent messages were verified again after restoring the viewport.
+
+This verifies recovery from a lost report, not uninterrupted coverage.
+Absence of a jump-to-latest control did not prove the viewport was current.
+Clipboard contents and scroll position can change; no messages were sent.
+
+### Continuous channel scan (Waydroid, 2026-12-21)
+
+Three independent stdio clients followed the preceding cursor, starting at
+two known recent scheduled posts. Results (screens / new rows / stop):
+8 / 4 / limit, 8 / 1 / limit, 4 / 1 / channel_beginning. No join flagged
+a gap. The five known messages each matched once, including the broadcast
+with its expected thread parent. A separate first-screen check at the
+beginning identified the membership event and earliest known post.
+The final cursor was null. Recent posts were visible again after restoration.
+
+This exercises one static, single-member conversation, not general history
+completeness. A subsequent fix preserved the caller's navigation profile
+during link validation; a live single-screen scan followed by a same-device
+channel header check passed. The three-client scan preceded that fix.
+
+### Visible file results (Waydroid, 2026-12-21)
+
+An independent stdio client enabled only the optional visible file results
+reader on the existing Files tab of a scoped, single-member channel search.
+The exact date query returned one file, matching the synthetic TXT name,
+author and Today label, with displayed_total 1 and complete false. A
+different date query returned unavailable / screen_unverified and no file
+metadata. The reader did not tap or navigate; setup used Android Back to
+leave the existing preview. This does not verify stable file IDs, multiple
+pages, original file bytes or workspace-wide search.
+
+### Channel attachment actions (Waydroid, 2026-12-21)
+
+On an authorized channel, open the Android Attachments sheet and run
+`uv run --locked waydroid-slack-mcp --check-layout attachments`.
+The command does not navigate or select anything. It reports only known
+visible action labels with enabled, clickable rows. In a single-member
+channel the observed actions were Upload a file, Create a List Item,
+Recent canvases and Recent files. This does not establish access to any
+specific list or canvas. In particular, creating an item is not creating
+a list, and a recent-items picker is not a channel-scoped directory.
+
+Slack documents mobile creation via the workspace Files surface for
+[Lists](https://slack.com/help/articles/27452748828179-Use-lists-in-Slack)
+and [Canvas](https://slack.com/help/articles/203950418-Use-a-canvas-in-Slack).
+That surface was not opened as part of this channel-only check.
+
+### Linked channel search — five-viewport device check
+
+Starting at the top of a static, single-member private channel search, one
+Waydroid MCP call verified 12 observations across five viewports. The counts
+of newly returned message timestamps were 2, 2, 2, 2, 0. The eight unique
+timestamps matched the displayed count, including two scheduled posts and
+one broadcast reply counted once. The first two viewports had no shared
+verified timestamp: `gap_detected: true` remained appropriate despite
+`search_coverage.status: count_matched`. This is not proof of completeness.
+
+With the adaptive linked-search stride, the same five-viewport device
+check returned 2, 2, 1, 2, 1 new timestamps. All four joins had verified
+overlap. The displayed and unique counts were both eight, with one broadcast
+and two scheduled messages. The unchanged gap detector reported false.
+This static sample does not prove completeness for other layouts or live
+result changes. Unlinked scans retain the original half-viewport stride.
+
+### File results: single-page stopping on Android
+
+In a scoped search with one visible TXT and a displayed file count of one,
+two independent stdio clients exercised the paging option. With scrolling
+disabled the server rejected an eight-page request. With it enabled the
+same request returned one page, one row and `complete:false`, without
+invoking the swipe helper. A mismatched date query returned no metadata.
+This does not exercise scrolling between real file rows or prove stable
+file identity. No files were opened, uploaded or downloaded in this check.
+
+### Member filtering boundary
+
+On a private channel reporting one member, the unfiltered Android member
+page had no rows. Neither the account handle nor the display name yielded
+a member row. Clearing the filter restored the empty container. This does
+not establish that the member is absent. The calibrated reader now rejects
+empty or wholly clipped lists and active native filters before local matching.
+A local filter can still return zero matches on a verified nonempty page.
+Successful roster extraction remains unverified on this device.
+
+### Native first-reaction shortcuts
+
+For an approved own post without existing reactions in a calibrated solo
+private channel, the first_reaction profile accepts white_check_mark,
+eyes, tada and +1 only. Each must be present as a unique matching shortcut
+in both Android trees and report enabled, unchecked and unselected.
+One device check verified all four button identities without tapping.
+No custom emoji directory was opened. A subsequent native calibration on a verified own test post used the
+candidate shortcut selector for +1, observed exactly one
+`+1 emoji, 1 reaction` chip and restored the original no-reaction state.
+This was not an end-to-end MCP grant/receipt test. An uncertain result
+must not be retried.
+
+### Batch reaction detail calibration
+
+On one synthetic post in a private single-member channel, the native reader
+queried eyes and white_check_mark in both orders. Each invocation used
+one reaction long press for both tabs and a separate message long press
+for the permalink check. Both tabs showed one actor and a count of one.
+The self display label included a (you) suffix; the account handle matched.
+The API preserves the original labels, not a guessed member ID. Both
+temporary reactions were removed and the original post link and empty
+reaction state were rechecked. This was an adapter-level device check,
+not a real MCP grant round trip or a multi-actor test.
+
+### Native channel canvas observation
+
+On one private test channel, the clickable parent of Add canvas opened
+an Untitled WebView editor directly. Reopening the channel sheet showed
+a persistent canvas tab. Treat this as a write, not a discovery gesture.
+No text was entered or shared separately. The strict channel details
+reader only observes the tab before and after channel link capture.
+This does not implement MCP creation, editing, sharing or export.
+
+### Native canvas edit and reopen
+
+The existing blank channel canvas was identified by its native Copy link
+action (workspace and file path components), not just the Untitled title.
+The focused WebView editor accepted two synthetic plain-text lines. After
+leaving the editor, selecting the exact channel suggestion restored the
+canvas directly rather than the message list. A fresh native link matched
+the original and the editor exposed all 40 characters including the line
+break, exactly. No separate share action was used. The sample was retained.
+This was Android UI calibration, not an MCP write or Markdown export test.
+A channel jump must not assume that the message composer is active.
+
+### Visible canvas via local MCP
+
+On the retained Android sample above, the local stdio client saw a
+non-read-only tool, rejected a caller-supplied target and returned the
+exact 40 characters with `complete=false` and `untrusted=true` for `{}`.
+The native toolbar exposed two text rows. This checks only an already-open,
+operator-pinned canvas. Rich formatting, complete export, other permissions,
+and MCP creation, editing and sharing remain unverified.
+
+### Native canvas editor text boundaries
+
+A single pinned test canvas retained 48 literal characters containing heading,
+bold and list syntax. No separate formatting evidence was exposed. A second
+sample with 65 numbered paragraphs plus start/end lines returned all 2,739
+characters through the stdio MCP reader from a single 689-pixel-high editor.
+The original 40-character text was restored. This tests plain-text transport
+only, not Markdown rendering, complete export or server-side version history.
+
+The tested Android canvas menu exposed Copy link, Share in Slack and
+Save for later, not an explicit Markdown export. The optional embedded
+Markdown snapshot reproduced a two-line fixture as a literal code block
+over stdio. This does not establish that native export is unavailable on
+other layouts, or that the snapshot preserves formatting.
+
+### Android canvas formatting visibility
+
+[Slack's mobile instructions](https://slack.com/help/articles/203950418-Use-a-canvas-in-Slack)
+say to start typing to reveal the formatting bar. On the pinned test
+canvas, focus and a selection shortcut exposed no identifiable formatting
+action in the regular or multi-window accessibility tree. A hardware-key
+probe did not change the observed text. A verified editor fill changed
+40 characters to 41, but still yielded no identifiable formatting toolbar
+or style state. The original text was restored. This tests the observed
+WebView and input methods only; it does not establish that the visual
+toolbar is absent or that other Android clients cannot format text.
+Do not infer formatting from literal markup or tap guessed coordinates.
+
+A later visual probe found the toolbar after an actual word long press
+and keyboard appearance. Show formatting opened a separate Format sheet.
+The raw clickable parent exposed checked, not selected. The diagnostic
+identified 14 controls and the body style. One Bold tap did not yield
+a checked state; the style change was not confirmed or retried. Plain
+text equality does not prove that all styling is unchanged.
+
+### Canvas selection evidence
+
+On the test WebView, the initial IME offsets matched a newly selected word.
+Extending the highlight by keyboard visibly changed its width but left the
+reported initial offsets unchanged. Neither Ctrl+C nor Android KEYCODE_COPY
+replaced a fresh clipboard marker. Do not use those initial offsets to
+authorize range formatting. The passive Format diagnostic explicitly returns
+`selection_verified: false`. No style action was taken during this probe.
+The pinned editor text matched the original after dismissal.
+
+### Android floating Copy action
+
+A visual check on the synthetic canvas located the system floating Copy
+action and confirmed the highlighted word before invocation. One four-letter
+selection produced an exact clipboard match. A different five-letter
+selection left the clipboard at its previous blank marker at the observation
+time. The visible selection disappeared after Copy. Even a successful
+clipboard match is therefore historical evidence, not proof of the current
+range for a later formatting action. Do not use it to enable style writes.
+No formatting command was issued during this check.
+
+### Native known-receipt coverage
+
+One scoped, linked channel viewport matched four previously confirmed
+identities (two scheduled posts, a broadcast reply, and a TXT post)
+exactly once. Removing or duplicating one observed row in memory produced
+the missing and duplicate verdicts. The actual scan remained partial.
+Thread batches with a separate parent must also agree on its host, channel
+and root timestamp; this additional check was tested offline.
+
+### Native thread receipt coverage across processes
+
+From the scoped test channel the verified long parent was located after
+nine swipes. The channel and thread links agreed. Two independent stdio
+clients scanned six and five viewports using the same checkpoint chain.
+One known reply appeared in each batch, in expected order, with neither
+gap flag set. The combined receipt check returned known_once. Replacing
+the explicit root in memory with another valid channel post returned
+parent. This is a static two-reply fixture, not a complete-history claim.
+
+### One call from channel to pinned thread
+
+Candidate ca9d7fd, single-member private channel, static fixture. The
+preflight established the expected root and moved it offscreen before the
+call. With a 16-viewport budget and open_from_channel enabled, one local
+stdio call verified the root and returned the two known reply timestamps
+once each, in order, on thread viewports four and nine. The result was
+known_once, gap_detected=false, stop=reply_count_matched, complete=false.
+The call took 66 seconds, excluding fixture setup. An earlier outer
+timeout supplied no usable evidence. No messages were sent or edited.
+
+### Chronological index on a reverse thread scan
+
+On a single-member private channel, a one-page native scan first verified
+both known reply links. After moving to a viewport containing only the
+newer reply, a two-page scan returned one new row per page, newest first.
+Following chronological_index returned the two expected native timestamps
+oldest first. Both parent timestamps matched and gap_detected was false.
+No message was created or changed. This static result remains incomplete
+by contract and says nothing about live updates during pagination.

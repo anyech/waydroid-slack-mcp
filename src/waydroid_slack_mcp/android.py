@@ -19,6 +19,47 @@ DEFAULT_CLI = "mobilecli"
 CLI = mobilecli(DEFAULT_CLI)
 
 
+def viewport(device, messages):
+    def inside(node):
+        box = messages["rect"]
+        rect = node["rect"]
+        return device.visible(node) and all(
+            box[k] <= rect[k] and rect[k] + rect[d] <= box[k] + box[d]
+            for k, d in (("x", "width"), ("y", "height"))
+        )
+
+    return inside
+
+
+def press_for_link(device, listing, body, *, require_margin=False):
+    # A long press in rich text can open the URL sheet instead of the message.
+    b = body["rect"]
+    if (require_margin or b["height"] >= 200) and viewport(device, listing)(body):
+        for row in listing.get("children") or []:
+            if row.get("identifier") not in ("com.Slack:id/message_layout", "com.Slack:id/message_details_layout"):
+                continue
+            parts = list(walk([row]))
+            if not any(n is body for n in parts) or not viewport(device, listing)(row):
+                continue
+            r = row["rect"]
+            x, y = (r["x"] + b["x"]) // 2, b["y"] + b["height"] // 2
+            if not (r["x"] + 30 <= x <= r["x"] + r["width"] - 30
+                    and r["y"] + 30 <= y <= r["y"] + r["height"] - 30):
+                break
+            def covers(rect):
+                return all(rect[k] - 8 <= pos <= rect[k] + rect[d] + 8
+                           for k, d, pos in (("x", "width", x), ("y", "height", y)))
+            if any(covers(n["rect"]) for n in parts if not n.get("children")):
+                break
+            device.unlocked()
+            require(device.foreground() == SLACK)
+            device.adb("shell", f"input swipe {x} {y} {x} {y} 700")
+            time.sleep(0.7)
+            return
+    require(not require_margin)
+    device.tap(body, True)
+
+
 class ThreadReply(ValueError):
     """A valid reply permalink is not a parent post."""
 
@@ -228,10 +269,24 @@ class Android:
                 "reason": getattr(self, "issue", None) or "runtime_unavailable"
             }
 
-    def tap(self, n, long=False, package=SLACK):
+    def check_tap_target(self, n, package=SLACK):
+        # MobileCLI refs are snapshot positions, not persistent identities.
         self.unlocked()
         require(self.foreground() == package)
-        self.cli("io", "longpress" if long else "tap", n["ref"])
+        ref = n["ref"]
+        require(isinstance(ref, str) and ref)
+        nodes = walk(self.cli("dump", "ui")["elements"])
+        current = one(node for node in nodes if node.get("ref") == ref)
+        require(current == n and current.get("enabled", True))
+        require(self.foreground() == package)
+        return ref
+
+    def tap(self, n, long=False, package=SLACK):
+        ref = self.check_tap_target(n, package)
+        self._dispatch_tap(ref, long)
+
+    def _dispatch_tap(self, ref, long=False):
+        self.cli("io", "longpress" if long else "tap", ref)
         time.sleep(0.55)
 
     def fill(self, s):
@@ -405,9 +460,10 @@ class Android:
                     require(
                         self.adb("shell", "sha256sum " + remote).split()[0] == sha(data)
                     )
+                ref = self.check_tap_target(item, picker)
                 if entry == name:
                     selecting = True
-                self.tap(item, package=picker)
+                self._dispatch_tap(ref)
             time.sleep(0.8)
 
         finally:
@@ -523,9 +579,10 @@ class Android:
             self.cleanup()
         return verified
 
-    def message_ts(self, url, parent=None):
-        host = self.p["host"]
-        channel = self.p["channel_id"]
+    def message_ts(self, url, parent=None, *, target=None):
+        profile = self.p if target is None else target
+        host = profile["host"]
+        channel = profile["channel_id"]
         require(re.fullmatch(r"[a-z0-9-]+(?:\.enterprise)?\.slack\.com", host))
         require(re.fullmatch(self.channel_pattern, channel))
         path, _, _ = url.partition("?")
@@ -582,7 +639,16 @@ class SelfDM(NativeComposer, Android):
         return "Also send as a direct message"
 
     def header(self, u):
-        bar = control(u, "toolbar_compose")
+        if any(n.get("identifier") == "com.Slack:id/toolbar_compose" for n in u):
+            bar = control(u, "toolbar_compose")
+        else:
+            root = one(n for n in u if n.get("identifier") == "android:id/content")
+            bar = one(n for n in root["children"]
+                      if n.get("type") == "android.view.View" and not n.get("identifier")
+                      and len(n.get("children") or []) == 3
+                      and label(n["children"][1]) == self.title())
+            r = bar["rect"]
+            require(self.visible(bar) and r["y"] + r["height"] <= control(u, "messages_list")["rect"]["y"])
         require(self.visible(exact(walk([bar]), self.title())))
         require(
             not any(
@@ -610,6 +676,11 @@ class SelfDM(NativeComposer, Android):
         self.adb("shell", f"input swipe {x} {y} {x} {y} 700")
         time.sleep(0.55)
 
+    @staticmethod
+    def single_member_label(node):
+        value = label(node)
+        return value == "1 member" or value.startswith("1 member •")
+
     def solo_channel(self, u):
         if not isinstance(self, Channel) or self.p.get("private") is not True:
             return False
@@ -617,7 +688,7 @@ class SelfDM(NativeComposer, Android):
         return (
             sum(label(x) == "Private" for x in bar) == 1
             and sum(
-                label(x) == "1 member" or label(x).startswith("1 member •") for x in bar
+                self.single_member_label(x) for x in bar
             )
             == 1
         )
@@ -669,11 +740,19 @@ class SelfDM(NativeComposer, Android):
             require(label(control(walk([prev]), "name")) == self.p["author"])
         return row
 
+    def press_parent(self, u, row):
+        snippet = any(n.get("identifier") == "com.Slack:id/snippet_preview_view" for n in walk([row]))
+        node = row if self.visible(row) and not snippet else control(walk([row]), "msg_text")
+        body = control(walk([row]), "msg_text")
+        if getattr(self, "scan_parent_margin", False) or (self.visible(row) and body["rect"]["height"] >= 200):
+            press_for_link(self, control(u, "messages_list"), body, require_margin=True)
+        else:
+            self.press_message(node, u, "messages_list")
+
     def link(self, text, author=None):
         u = self.view()
         row = self.row(u, text, author, probing=author is None)
-        node = row if self.visible(row) else control(walk([row]), "msg_text")
-        self.press_message(node, u, "messages_list")
+        self.press_parent(u, row)
         ts = self.copy_timestamp(author is None)
         if author is None:
             self.verified_own = text
@@ -694,7 +773,9 @@ class SelfDM(NativeComposer, Android):
         menu = self.view()
         if own:
             exact(menu, "Edit message")
-        copy = exact(menu, "Copy link to message")
+        return self.copy_link(exact(menu, "Copy link to message"))
+
+    def copy_link(self, copy):
         marker = os.urandom(12).hex()
         self.cli("io", "clipboard", "set", marker)
         require(self.cli("io", "clipboard", "get")["text"] == marker)
@@ -890,12 +971,7 @@ class SelfDM(NativeComposer, Android):
         require(field["text"] == text and self.visible(field))
         if not field.get("focused"):
             self.tap(field)
-        nodes[:] = self.view()
-        if any(
-            n.get("identifier") == "android:id/suggestionWindowContainer" for n in nodes
-        ):
-            self.back()
-            nodes[:] = self.view()
+        nodes[:] = self.composer_view()
         self.parent_complete(nodes)
         require(control(nodes, "message_input_field")["text"] == text)
 
@@ -915,7 +991,8 @@ class SelfDM(NativeComposer, Android):
             control(nodes, "replies_list")
 
     def open_thread(self, readback=False):
-        row = self.row(self.view(), self.p["anchor"], self.anchor_author())
+        u = self.view()
+        row = self.row(u, self.p["anchor"], self.anchor_author())
         if (
             readback
             and getattr(self, "by_timestamp", False)
@@ -923,7 +1000,7 @@ class SelfDM(NativeComposer, Android):
                 x.get("identifier") == "com.Slack:id/replies_count" for x in walk([row])
             )
         ):
-            self.press_message(row, self.view(), "messages_list")
+            self.press_parent(u, row)
             self.tap(exact(self.view(), "Reply"))
             self.hide_keyboard()
             self.thread_context(self.view())
@@ -953,11 +1030,7 @@ class SelfDM(NativeComposer, Android):
             require(self.visible(count))
             self.tap(count)
         else:
-            self.press_message(
-                row if self.visible(row) else control(walk([row]), "msg_text"),
-                self.view(),
-                "messages_list",
-            )
+            self.press_parent(u, row)
             self.tap(exact(self.view(), "Reply"))
         u = self.view()
         self.empty(u)
@@ -1115,6 +1188,11 @@ class SelfDM(NativeComposer, Android):
         raise ValueError("target_not_verified")
 
     def bind(self, req, p):
+        if isinstance(self, Channel) and req.get("stage_draft") and not (
+            isinstance(p.get("anchor_author"), str) and p["anchor_author"].strip()
+        ):
+            self.issue = "anchor_author_required"
+            raise ValueError(self.issue)
         self.req, self.p = req, p
         self.broadcast_enabled = False
         self.verified_own = None
@@ -1168,13 +1246,20 @@ class SelfDM(NativeComposer, Android):
             and self.visible(n)
         )
 
+    QUICK_REACTIONS = {
+        "white_check_mark": "white check mark",
+        "eyes": "eyes",
+        "tada": "tada",
+        "+1": "+1",
+    }
+
     def allow_first(self, u, row):
         require(self.p.get("first_reaction") is True and self.p.get("private") is True)
         require(
             self.anchor_author() == self.p["author"]
-            and self.req["emoji"] == "white_check_mark"
+            and self.req["emoji"] in self.QUICK_REACTIONS
         )
-        one(n for n in walk([self.toolbar(u)]) if label(n).startswith("1 member •"))
+        one(n for n in walk([self.toolbar(u)]) if self.single_member_label(n))
         require(
             not any(
                 "reaction" in label(n).lower() or "reaction" in str(n.get("identifier"))
@@ -1183,6 +1268,8 @@ class SelfDM(NativeComposer, Android):
         )
 
     def quick_button(self):
+        name = self.QUICK_REACTIONS.get(self.req["emoji"])
+        require(name is not None)
         u = self.view()
         exact(u, "Open emoji picker")
         exact(u, "Edit message")
@@ -1190,7 +1277,7 @@ class SelfDM(NativeComposer, Android):
             n
             for n in u
             if n.get("clickable")
-            and any(label(x) == "white check mark" for x in walk([n]))
+            and any(label(x) == name for x in walk([n]))
         )
         require(self.visible(parent))
         raw = json.loads(self.cli("dump", "ui", "--format", "raw")["rawData"])
@@ -1200,7 +1287,7 @@ class SelfDM(NativeComposer, Android):
             if n.get("rect") == parent["rect"]
             and n.get("clickable")
             and any(
-                (x.get("content-desc") or x.get("text")) == "white check mark"
+                (x.get("content-desc") or x.get("text")) == name
                 for x in walk([n])
             )
         )
@@ -1227,11 +1314,11 @@ class SelfDM(NativeComposer, Android):
                 self.p.get("private") is True
                 and self.anchor_author() == self.p["author"]
             )
-            one(n for n in walk([self.toolbar(u)]) if label(n).startswith("1 member •"))
-            require(self.req["emoji"] == "white_check_mark")
+            one(n for n in walk([self.toolbar(u)]) if self.single_member_label(n))
+            require(self.req["emoji"] in self.QUICK_REACTIONS)
             layout = control(walk([row]), "reactions_layout")
             require(label(layout) == "1 reaction")
-            chip = exact(walk([layout]), "white_check_mark emoji, 1 reaction")
+            chip = exact(walk([layout]), self.req["emoji"] + " emoji, 1 reaction")
             require(
                 self.visible(chip)
                 and label(control(walk([chip]), "reaction_count")) == "1"
@@ -1345,11 +1432,36 @@ class SelfDM(NativeComposer, Android):
                 require(not self.field(self.view())["text"])
             self.compose()
         else:
+            if req.get("stage_draft"):
+                self.reserve_draft()
             self.fill(req["text"])
         for name, data in files.items():
             self.attach(name, data)
             self.hide_keyboard()
         self.ready()
+        return True
+
+    def check_draft(self, req, profile):
+        """Only inspect the already open composer and copy its visible anchor link."""
+        require(req.get("stage_draft") is True)
+        p = profile | {"start_session": False, "auto_open": False,
+                       "repair_session": False, "reconnect_serial": None}
+        self.bind(req, p)
+
+        def inspect():
+            nodes = self.composer_view()
+            require(self.field(nodes)["text"] == req["text"] and not self.chips(nodes))
+            return nodes
+
+        nodes = inspect()
+        if req.get("thread_ts"):
+            require(self.thread_link(nodes) == req["thread_ts"])
+        elif isinstance(self, Channel) and "anchor" not in p:
+            self.header(nodes)
+            self.resolve_parent(history=True, draft_nodes=nodes)
+        else:
+            require(self.link(p["anchor"]) == p["anchor_ts"])
+        inspect()
         return True
 
     def single_reply_rows(self, rs):
@@ -1382,22 +1494,24 @@ class SelfDM(NativeComposer, Android):
                     )
         return rows
 
+    def verify_snippet_name(self, row, name):
+        preview = control(walk([row]), "snippet_preview_view")
+        require(self.visible(preview))
+        self.tap(preview, True)
+        menu = self.view()
+        exact(menu, "Copy link")
+        try:
+            one(n for n in menu if n.get("identifier") == "com.Slack:id/title"
+                and self.visible(n) and label(n) == name)
+        finally:
+            self.back()
+
     def verify_snippets(self):
         for i, name in enumerate(self.req["files"]):
             u = self.view()
             self.parent(u)
             rows = self.single_reply_rows(control(u, "replies_list"))
-            preview = control(walk([rows[i]]), "snippet_preview_view")
-            require(self.visible(preview))
-            self.tap(preview, True)
-            menu = self.view()
-            exact(menu, "Copy link")
-            one(
-                n
-                for n in menu
-                if n.get("identifier") == "com.Slack:id/title" and label(n) == name
-            )
-            self.back()
+            self.verify_snippet_name(rows[i], name)
         u = self.view()
         self.parent(u)
         return self.single_reply_rows(control(u, "replies_list"))[0]
@@ -1425,14 +1539,16 @@ class SelfDM(NativeComposer, Android):
         ]
         if (
             not names
-            and self.req.get("thread_ts")
             and self.req["files"]
             and any(
                 n.get("identifier") == "com.Slack:id/snippet_preview_view"
                 for n in parts
             )
         ):
-            if channel_view is None:
+            if not self.req.get("thread_ts"):
+                require(channel_view is not None and not self.req.get("ts"))
+                self.verify_snippet_name(row, one(self.req["files"]))
+            elif channel_view is None:
                 row = self.verify_snippets()
                 require(label(control(walk([row]), "name")) == self.p["author"])
             else:
@@ -1458,7 +1574,10 @@ class SelfDM(NativeComposer, Android):
         return [
             n
             for n in u
-            if label(n) == "Jump to most recent message"
+            if (label(n) == "Jump to most recent message" or (
+                n.get("identifier") == "com.Slack:id/advanced_message_return_to_recent_view"
+                and any(label(c) == "Jump to most recent message" for c in n.get("children") or [])
+            ))
             and n.get("clickable") is True
             and self.visible(n)
             and n.get("identifier") != "com.Slack:id/msg_text"
@@ -1642,13 +1761,21 @@ class Channel(SelfDM):
         self.header(self.view())
         return url
 
-    def resolve_parent(self, history=False, *, current_only=False):
+    def resolve_parent(self, history=False, *, current_only=False, draft_nodes=None, body_digest=None):
         p = self.p
         target = p["anchor_ts"] if history else self.req["thread_ts"]
         require(re.fullmatch(r"[0-9]{10}\.[0-9]{6}", target))
-        require(p.get("auto_open") is True and self.anchor_author() == p["author"])
+        require(self.anchor_author() == p["author"])
         require(p.get("anchor_ts", target) == target)
-        for u, listing in self.anchor_pages(not current_only):
+        if draft_nodes is None:
+            require(p.get("auto_open") is True)
+            pages = self.anchor_pages(not current_only)
+        else:
+            require(history and self.req.get("stage_draft") is True)
+            pages = [(draft_nodes, control(draft_nodes, "messages_list"))]
+        for u, listing in pages:
+            if body_digest is not None:
+                require(self.solo_channel(u))
             candidates = []
             for row in walk([listing]):
                 if row.get("identifier") != "com.Slack:id/message_layout":
@@ -1677,6 +1804,8 @@ class Channel(SelfDM):
                 ):
                     candidates.append(label(texts[0]))
             for text in reversed(candidates):
+                if body_digest is not None and sha(text.encode()) != body_digest:
+                    continue
                 try:
                     stamp = self.link(text)
                 except ThreadReply:
@@ -1750,6 +1879,9 @@ class Channel(SelfDM):
             n.get("identifier") == "com.Slack:id/toolbar_compose" for n in u
         ):
             return super().toolbar(u)
+        return self.private_toolbar(u)
+
+    def private_toolbar(self, u):
         # New Slack layout: untagged title group directly under the content root.
         root = one(n for n in u if n.get("identifier") == "android:id/content")
         bar = one(
