@@ -977,6 +977,11 @@ def main():
                         "reconnect_serial": False,
                     },
                 )
+                if args.calibrate_members:
+                    reason = "keyboard_obstructed"
+                    ui.hide_keyboard()
+                    reason = "target_not_verified"
+                    ui.calibration_start()
                 if p.get("team"):
                     ui.ensure_target()
                 reason = "keyboard_obstructed"

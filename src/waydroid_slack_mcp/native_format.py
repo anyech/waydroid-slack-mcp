@@ -106,7 +106,7 @@ class NativeComposer:
     def editor(self, expected):
         from .android import require
 
-        e = self.field(self.view())
+        e = self.field(self.composer_view())
         require(e.get("text") == expected)
         return e
 

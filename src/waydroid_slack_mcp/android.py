@@ -1073,6 +1073,17 @@ class SelfDM(NativeComposer, Android):
     def toolbar(self, u):
         return control(u, "toolbar_compose")
 
+    def calibration_start(self):
+        nodes = self.view()
+        if any(n.get("identifier") == "com.Slack:id/replies_list" for n in nodes):
+            sub = control(nodes, "toolbar_subtitle")
+            require(self.visible(sub) and chrome(sub) == self.subtitle())
+            self.empty(nodes)
+            self.back()
+            nodes = self.view()
+            self.header(nodes)
+            self.empty(nodes)
+
     def exit_same_channel_thread(self, u):
         if not (
             isinstance(self, Channel)
@@ -1430,7 +1441,9 @@ class SelfDM(NativeComposer, Android):
                 require(p.get("replace_plain") is True)
                 self.fill("")
                 require(not self.field(self.view())["text"])
+            self.issue = "composition_failed_draft_may_remain"
             self.compose()
+            self.issue = None
         else:
             if req.get("stage_draft"):
                 self.reserve_draft()
@@ -1587,6 +1600,7 @@ class SelfDM(NativeComposer, Android):
         # Follow only the requested full text back to its author. In thread
         # readback the viewport may initially show only the attested parent.
         jumped = False
+        checked_keyboard = False
         for attempt in range(14):
             if thread:
                 self.thread_context(u)
@@ -1632,6 +1646,11 @@ class SelfDM(NativeComposer, Android):
                     raise ValueError("broadcast_not_visible")
             require(self.visible(listing))
             r = listing["rect"]
+            if thread and r["height"] < 200 and not checked_keyboard:
+                checked_keyboard = True
+                self.hide_keyboard()
+                u = self.view()
+                continue
             require(r["height"] >= 200)
             x = r["x"] + r["width"] // 2
             y = r["y"] + r["height"] // 6
