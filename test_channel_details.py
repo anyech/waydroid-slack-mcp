@@ -266,3 +266,54 @@ class SearchNavigation(unittest.TestCase):
             reader.navigate_channel(self.ui, "demo-room")
         self.ui.tap.assert_not_called()
         self.ui.fill.assert_not_called()
+
+    def test_unselectable_namesake_blocks_navigation(self):
+        from copy import deepcopy
+        clipped = deepcopy(self.row)
+        clipped["rect"]["y"] += 1
+        for other in (clipped, dict(self.row, enabled=False),
+                      dict(self.row, children=[n("channel_name","demo-room")])):
+            with self.subTest(other=other):
+                self.field.update(text="demo-room", focused=False)
+                self.listing["children"] = [self.row, other]
+                with self.assertRaises(ValueError):
+                    reader.navigate_channel(self.ui, "demo-room")
+                self.ui.tap.assert_not_called()
+                self.ui.fill.assert_not_called()
+
+    def test_incomplete_different_channel_does_not_block(self):
+        self.listing["children"].append(n("channel_name","demo-room2"))
+        reader.navigate_channel(self.ui, "demo-room")
+        self.ui.tap.assert_called_once_with(self.row)
+
+    def test_namesake_appears_on_second_frame(self):
+        original = self.ui.view
+        self.field.update(text="demo-room", focused=False)
+        def snapshot():
+            if self.ui.view.call_count == 3:
+                self.listing["children"].append(dict(self.row, enabled=False))
+            return original()
+        self.ui.view = Mock(side_effect=snapshot)
+        with self.assertRaises(ValueError):
+            reader.navigate_channel(self.ui, "demo-room")
+        self.ui.tap.assert_not_called()
+        self.ui.fill.assert_not_called()
+        self.field.update(focused=True)
+        self.assertEqual(reader.channel_suggestions(self.ui, "demo-room")["names"], ["demo-room"])
+
+    def test_preserve_other_query_and_report_occupied(self):
+        for focus in (True, False):
+            self.field.update(text="demo-room-other", focused=focus)
+            with self.assertRaises(reader.SearchFieldOccupied):
+                reader.navigate_channel(self.ui, "demo-room")
+        self.ui.fill.assert_not_called()
+        self.ui.tap.assert_not_called()
+
+    def test_unknown_surface_is_not_reported_as_occupied(self):
+        self.field.update(text="existing")
+        self.ui.view = lambda: list(walk([self.bar, self.listing, n("message_input_field")]))
+        with self.assertRaises(ValueError) as failure:
+            reader.navigate_channel(self.ui, "demo-room")
+        self.assertNotIsInstance(failure.exception, reader.SearchFieldOccupied)
+        self.ui.fill.assert_not_called()
+        self.ui.tap.assert_not_called()

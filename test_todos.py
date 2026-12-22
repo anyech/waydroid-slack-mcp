@@ -42,3 +42,33 @@ class Todo(unittest.TestCase):
         args = dict(todo_id="a", status="snoozed", date_snoozed_until="2026-09-11T00:00:00Z")
         self.assertEqual(preview("update", args, TZ)["date_snoozed_until"], 1789084800)
         self.assertNotIn("date_snoozed_until", preview("update", args | {"status":"completed"}, TZ))
+
+
+class LinkedTodo(unittest.TestCase):
+    def test_exact_reply(self):
+        root = "https://demo.slack.com/archives/C12345678/p1700000000000001"
+        reply = "https://demo.slack.com/archives/C12345678/p1700000001000002?thread_ts=1700000000.000001&cid=C12345678"
+        for url, stamp in ((root,"1700000000.000001"),(reply,"1700000001.000002")):
+            result = preview("create", {"permalink":url}, TZ)
+            self.assertEqual(result, {"channel_id":"C12345678","message_ts":stamp,
+                                      "expected_host":"demo.slack.com"})
+
+    def test_conflicting_or_invalid_source(self):
+        url = "https://demo.slack.com/archives/C12345678/p1700000001000002?thread_ts=1700000000.000001&cid=C12345678"
+        for packet in ({"permalink":url,"message_ts":"1700000000.000001"},
+                       {"permalink":url,"channel_id":"C99999999"},
+                       {"permalink":url.replace("cid=C12345678","cid=C99999999")},
+                       {"permalink":url.replace("thread_ts=1700","thread_ts=1900")},
+                       {"permalink":url.replace("https:", "http:")},
+                       {"permalink":url+"&other=1"},
+                       {"permalink":"https://demo.slack.com/files/U12345678/F12345678/test.txt"}):
+            with self.assertRaises(ValueError):
+                preview("create", packet, TZ)
+
+    def test_reply_link_still_rejected_for_post_and_edit(self):
+        from waydroid_slack_mcp import server
+        url = "https://demo.slack.com/archives/C12345678/p1700000001000002?thread_ts=1700000000.000001&cid=C12345678"
+        for tool, field in ((server.SEND,"permalink"), (server.EDIT,"edit_permalink")):
+            args = {"channel_id":"C12345678","message":"example",field:url}
+            with self.assertRaises(ValueError):
+                server.normalize(tool,args)

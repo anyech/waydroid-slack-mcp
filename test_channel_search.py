@@ -490,3 +490,74 @@ class ChannelSearch(unittest.TestCase):
         with patch.object(reader,"resolve_search",return_value=hit):
             result=reader.scan_search(self.ui,"demo","after:2026-12-19",1,target=base)
         self.assertEqual(result["pages"][0][0],hit)
+
+    def test_linked_cursor(self, sleep):
+        base = "https://demo.slack.com/archives/C12345678"
+        query = "after:2026-12-19"
+        nodes = self.screen(self.query, True)
+        reader.control(nodes, "recyclerview")["rect"].update(width=300,height=400)
+        self.ui.view = Mock(return_value=nodes)
+        self.ui.adb = Mock()
+        def hit(i):
+            return dict(author="Alex", text="sample", ts=f"1700000000.{i:06}",
+                        permalink=base+f"/p1700000000{i:06}")
+        def read(ids, cursor=None):
+            with patch.object(reader,"resolve_search",side_effect=list(map(hit,ids))):
+                return reader.scan_search(self.ui,"demo",query,len(ids)-int(bool(cursor)),
+                                          target=base,cursor=cursor)
+        token = read([1])["next_cursor"]
+        self.assertTrue(token)
+        with self.assertRaises(reader.StaleCursor):
+            read([2,3],token)
+        reader.control(nodes,"tab")["text"] = "Messages 8"
+        with self.assertRaises(reader.StaleCursor):
+            read([1,2],token)
+        self.ui.adb.assert_not_called()
+        reader.control(nodes,"tab")["text"] = "Messages 7"
+        result = read([1,1,2],token)
+        self.assertEqual(result["pages"],[[],[hit(2)]])
+        self.assertEqual(result["search_coverage"]["verified"],1)
+        self.assertNotEqual(result["next_cursor"],token)
+        self.assertIsNone(read([1,1],token)["next_cursor"])
+        self.ui.fill.assert_not_called()
+
+    def test_unlinked_cursor_rejected_before_read(self,sleep):
+        self.ui.view = Mock()
+        with self.assertRaises(ValueError):
+            reader.scan_search(self.ui,"demo","sample",1,cursor="a"*64)
+        self.ui.view.assert_not_called()
+
+    def test_cursor_visible_changes_stop_before_open(self, sleep):
+        base = "https://demo.slack.com/archives/C12345678"
+        query = "after:2026-12-19"
+        nodes = self.screen(self.query, True)
+        self.ui.view = Mock(return_value=nodes)
+        self.ui.adb = Mock()
+        hit = dict(author="Alex",text="sample",ts="1700000000.000001",
+                   permalink=base+"/p1700000000000001")
+        with patch.object(reader,"resolve_search",return_value=hit):
+            token = reader.scan_search(self.ui,"demo",query,1,target=base)["next_cursor"]
+        for key, value in (("tab","Messages 8"), ("name","Other"), ("msg_text","edited"),
+                           ("search_message_date","Yesterday"), ("message_time","1:30 PM"),
+                           ("nav_search_text_input","in:#demo sample")):
+            with self.subTest(key=key), patch.object(reader,"resolve_search") as lookup:
+                changed = self.screen(self.query, True)
+                if key in ("search_message_date","message_time"):
+                    reader.control(changed,"row")["children"].append(n(key,value))
+                else:
+                    reader.control(changed,key)["text"] = value
+                self.ui.view.return_value = changed
+                with self.assertRaises(reader.StaleCursor):
+                    reader.scan_search(self.ui,"demo","sample" if key=="nav_search_text_input" else query,
+                                       1,target=base,cursor=token)
+                lookup.assert_not_called()
+        self.ui.adb.assert_not_called()
+        self.ui.tap.assert_not_called()
+        self.ui.fill.assert_not_called()
+
+    def test_legacy_search_checkpoint_rejected_without_view(self, sleep):
+        self.ui.view = Mock()
+        with self.assertRaises(reader.StaleCursor):
+            reader.scan_search(self.ui, "demo", "sample", 1,
+                               target="https://demo.slack.com/archives/C12345678", cursor="a"*64)
+        self.ui.view.assert_not_called()

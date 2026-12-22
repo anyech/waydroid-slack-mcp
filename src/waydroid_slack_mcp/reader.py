@@ -5,7 +5,7 @@ import json
 import re
 import time
 
-from .android import press_for_link, viewport, SLACK, Channel, chrome, control, label, one, require, walk
+from .android import check_surface, press_for_link, viewport, SLACK, Channel, chrome, control, label, one, require, walk
 
 
 def canvas_snapshot(device, *, allow_blank=False):
@@ -266,7 +266,15 @@ def verified_channel_details(device, profile, link, *, discover_host=None, from_
                                                 "displayed_member_count": count, "canvas_tab_state": canvas}
 
 
-def query_suggestions(device, query, kind):
+class SearchFieldOccupied(ValueError):
+    pass
+
+
+class SuggestionsUnverified(ValueError):
+    pass
+
+
+def query_suggestions(device, query, kind, *, focus=False):
     """Only type a configured token into a verified empty autocomplete field."""
     pattern, read = {"user": (r"[a-zA-Z0-9_.-]{1,80}", user_suggestion),
                      "name": (r"(?!OR\Z)[^\W\d_]{1,80}", name_suggestions),
@@ -277,21 +285,44 @@ def query_suggestions(device, query, kind):
     def check(expected):
         autocomplete_field(device, device.view(), expected)
 
-    check("")
+    nodes, field = autocomplete_start(device, focus=focus)
+    if focus and not field.get("focused"):
+        landing = control(nodes, "find_with_header_container")
+        require(device.visible(landing) and control(walk([landing]), "nav_search_text_input") is field)
+        require(field.get("clickable") is True and field.get("enabled", True))
+        device.tap(field)
+        check("")
     try:
         device.fill(query)
+        previous = None
         for attempt in range(6):
+            if attempt:
+                time.sleep(0.3)
             check(query)
             try:
-                return read(device, query)
+                current = read(device, query)
             except ValueError:
-                if attempt == 5:
-                    raise
-                time.sleep(0.3)
+                previous = None
+                continue
+            if current == previous:
+                return current
+            previous = current
+        raise SuggestionsUnverified()
     finally:
         check(query)
         device.fill("")
         check("")
+
+
+def autocomplete_start(device, *, focus=False, reuse=None):
+    nodes = device.view()
+    field = control(nodes, "nav_search_text_input")
+    existing = field.get("text")
+    require(isinstance(existing, str))
+    autocomplete_field(device, nodes, existing, retained=focus or bool(existing))
+    if existing and existing != reuse:
+        raise SearchFieldOccupied()
+    return nodes, field
 
 
 def autocomplete_field(device, nodes, query, *, retained=False):
@@ -309,10 +340,15 @@ def autocomplete_list(device, query, *, retained=False):
     return listing
 
 
-def channel_candidates(device, prefix, *, retained=False):
+def channel_candidates(device, prefix, *, retained=False, navigating=False):
     """Visible channel suggestions; preserve namesakes without inferring IDs."""
     require(re.fullmatch(r"[a-z0-9_-]{1,80}", prefix))
     listing = autocomplete_list(device, prefix, retained=retained)
+    if navigating:
+        # A cropped or disabled namesake still makes the destination ambiguous.
+        require(sum(1 for n in walk([listing])
+                    if n.get("identifier") == "com.Slack:id/channel_name"
+                    and chrome(n) == prefix) <= 1)
     inside = viewport(device, listing)
     for row in listing.get("children") or []:
         if not (inside(row) and row.get("type") == "android.view.ViewGroup"
@@ -330,14 +366,13 @@ def channel_candidates(device, prefix, *, retained=False):
 
 def navigate_channel(device, title):
     require(re.fullmatch(r"[a-z0-9_-]{1,80}", title))
-    nodes = device.view()
-    retained = control(nodes, "nav_search_text_input").get("text") == title
-    autocomplete_field(device, nodes, title if retained else "", retained=retained)
+    _, field = autocomplete_start(device, reuse=title)
+    retained = field["text"] == title
     if not retained:
         device.fill(title)
 
     def matches():
-        return [row for name, row in channel_candidates(device, title, retained=retained)
+        return [row for name, row in channel_candidates(device, title, retained=retained, navigating=True)
                 if name == title]
 
     try:
@@ -538,6 +573,96 @@ def visible_custom_emoji(device, *, expand=False, pages=None, cursor=None):
                     next_cursor=emoji_checkpoint(panel, labels) if stop == "limit" else None)
     return dict(status="ok", scope="visible_custom_emoji", complete=False,
                 untrusted=True, labels=labels)
+
+
+def _home_page(device, workspace):
+    """Only the English Home layout with corroborated private unread rows."""
+    device.unlocked()
+    require(device.foreground() == SLACK)
+    raw = json.loads(device.cli("dump", "ui", "--format", "raw")["rawData"])
+    require(device.foreground() == SLACK)
+    nodes = [n for n in walk(raw["hierarchy"]) if n.get("visible") and device.visible(n)]
+    menu = one(n for n in nodes if n.get("content-desc") == "Workspace menu")
+    top = menu["rect"]["y"]
+    require(workspace and top < device.size[1] // 5)
+    one(n for n in nodes if n.get("class") == "android.widget.TextView"
+        and n.get("text") == workspace and n["rect"]["y"] == top)
+    tabs = [one(n for n in nodes if n.get("text") == title
+                and n["rect"]["y"] > device.size[1] * 0.8) for title in ("Home", "DMs", "Search")]
+    active = one(n for n in nodes if n.get("selected") is True
+                 and n["rect"]["y"] > device.size[1] * 0.8
+                 and any(c is tab for c in walk([n]) for tab in tabs))
+    require([tab for tab in tabs if any(c is tab for c in walk([active]))] == [tabs[0]])
+    bottom = active["rect"]["y"]
+    rows = []
+    for row in nodes:
+        if (not row.get("clickable") or row.get("class") != "android.view.View"
+                or len(row.get("children") or []) != 1):
+            continue
+        children = row["children"][0].get("children") or []
+        if len(children) != 2:
+            continue
+        title = children[1]
+        if (title.get("class") != "android.widget.TextView" or not title.get("visible")
+                or not viewport(device, row)(title)):
+            continue
+        match = re.fullmatch(r"([a-z0-9_-]{1,80}), unread, Private", title.get("content-desc") or "")
+        if not match:
+            continue
+        require(chrome(title) == match[1])
+        r = row["rect"]
+        if top + menu["rect"]["height"] <= r["y"] and r["y"] + r["height"] < bottom:
+            rows.append((match[1], r))
+    require(rows)
+    return rows
+
+
+def _home_region(rows):
+    # Only swipe inside a continuous stack of verified channel rows.
+    rects = sorted((r for _, r in rows), key=lambda r: r["y"])
+    groups = []
+    for rect in rects:
+        if groups:
+            prev = groups[-1][-1]
+            end = prev["y"] + prev["height"]
+            if rect["y"] < end:
+                return None
+            if rect["y"] == end:
+                groups[-1].append(rect)
+                continue
+        groups.append([rect])
+    rects = max(groups, key=lambda group: sum(r["height"] for r in group))
+    if len(rects) < 3:
+        return None
+    x = max(r["x"] for r in rects)
+    width = min(r["x"] + r["width"] for r in rects) - x
+    height = sum(r["height"] for r in rects)
+    if width >= 100 and height >= 150:
+        return {"rect": dict(x=x, y=rects[0]["y"], width=width, height=height)}
+
+
+def home_channels(device, workspace, *, pages=1):
+    require(type(pages) is int and 1 <= pages <= 8)
+    result = dict(status="ok", scope="visible_private_unread_home", complete=False,
+                  untrusted=True)
+    batches = []
+    stop = "page_limit"
+    for index in range(pages):
+        rows = _home_page(device, workspace)
+        names = [name for name, _ in rows]
+        if pages == 1:
+            return dict(result, names=names)
+        if batches and names == batches[-1]:
+            stop = "repeated_view"
+            break
+        batches.append(names)
+        if index + 1 < pages:
+            region = _home_region(rows)
+            if region is None:
+                stop = "insufficient_region"
+                break
+            _swipe_list(device, region, reverse=True, min_height=150)
+    return dict(result, pages=batches, stop=stop)
 
 
 def visible_profile(device, expected):
@@ -959,9 +1084,9 @@ def scan_members(device, profile, limit, query="", cursor=None):
             "stop": stop, "members": [row for batch in pages for row in batch]}
 
 
-def _swipe_list(device, listing, reverse, *, retain_y=None):
+def _swipe_list(device, listing, reverse, *, retain_y=None, min_height=200):
     r = listing["rect"]
-    require(r["height"] >= 200 and r["width"] >= 100)
+    require(r["height"] >= min_height and r["width"] >= 100)
     x = int(r["x"] + r["width"] / 2)
     y = int(r["y"] + r["height"] / 4)
     end = int(r["y"] + r["height"] * 3 / 4)
@@ -1017,7 +1142,21 @@ def _paginate(device, page, matches, context, limit, cursor, key, reverse=False,
             for row in rows:
                 previous = collected.get(row[key])
                 if previous is not None:
-                    require(previous == row if key == "id" else previous["text"] == row["text"])
+                    if key == "id":
+                        require(previous == row)
+                        continue
+                    require(all(previous.get(k) == row.get(k)
+                                for k in ("text", "channel", "thread_ts", "broadcast")))
+                    if "attachment" in previous and "attachment" in row:
+                        require(previous["attachment"] == row["attachment"])
+                    before, now = previous.get("author"), row.get("author")
+                    if before and now:
+                        require(before == now)
+                    if not before and now:
+                        # Keep the strongest evidence without rewriting a prior page.
+                        collected[row[key]] = row
+                        if not matches(previous) and matches(row):
+                            fresh.append(row)
                     continue
                 collected[row[key]] = row
                 fresh.append(row)
@@ -1039,7 +1178,7 @@ def _paginate(device, page, matches, context, limit, cursor, key, reverse=False,
         # A filtered viewport can repeat while scrolling through a long
         # post or unlisted rows. Only the explicit page budget bounds it.
         boundary_reason = boundary(listing) if boundary else None
-        if not (allow_repeated or spanning) and signature in seen and not boundary_reason:
+        if not (allow_repeated or spanning or (key and rows)) and signature in seen and not boundary_reason:
             stop = "repeated_view"
             break
         seen.add(signature)
@@ -1479,10 +1618,16 @@ def resolve_search(device, channel, query, target, index, *, scroll=False, expec
                 text_is_excerpt=label(body) != message["text"], **message)
 
 
-def scan_search(device, channel, query, limit, *, target=None):
+def scan_search(device, channel, query, limit, *, target=None, cursor=None):
     """Retain every observation unless explicitly resolving native links."""
     require(type(limit) is int and 1 <= limit <= 8)
     _, expected = channel_query(channel, query)
+    if cursor is not None:
+        require(target)
+        if not re.fullmatch(r"[a-f0-9]{128}", cursor):
+            raise StaleCursor()
+    visible_token = None
+    context = ["linked_search", target, expected]
     totals = set()
 
     identities = {}
@@ -1497,15 +1642,23 @@ def scan_search(device, channel, query, limit, *, target=None):
         scoped_field(device, nodes, expected)
         hits.clear()
         result = channel_results(device, nodes, channel, hits=hits)
+        if not totals:
+            context.append(result["displayed_total"])
         totals.add(result["displayed_total"])
         require(len(totals) == 1)
         signature = _search_signature(result, hits) if target else None
         return control(nodes, "recyclerview"), result["messages"], signature
 
     def page():
+        nonlocal visible_token
         listing, messages, signature = snapshot()
         if target is None:
             return listing, messages
+        # Reject a changed screen before opening any hit or copying its link.
+        first = visible_token is None
+        visible_token = page_checkpoint(context, signature)
+        if first and cursor is not None and visible_token != cursor[:64]:
+            raise StaleCursor()
         linked = []
         for index, expected_row in enumerate(messages):
             hit = resolve_search(device, channel, query, target, index, scroll=True, expected_page=signature)
@@ -1521,17 +1674,18 @@ def scan_search(device, channel, query, limit, *, target=None):
         require(len({row["ts"] for row in linked}) == len(linked))
         return listing, linked
 
-    extra, pages, stop = _paginate(device, page, lambda _: True, [], limit, None, "ts" if target else None,
+    extra, pages, stop = _paginate(device, page, lambda _: True, context, limit, cursor[64:] if cursor else None, "ts" if target else None,
                                reverse=True, allow_repeated=True, swipe=advance,
                                boundary=lambda _: "empty_results" if totals == {0} else None)
     if target is not None:
         total = one(totals)
-        verified = len(identities)
-        require(sum(map(len, pages)) == verified <= total)
+        # The cursor screen was reverified, not returned as a new hit.
+        verified = sum(map(len, pages))
+        require(verified <= len(identities) <= total)
         coverage = dict(visible_total=total, verified=verified,
                         status="count_matched" if verified == total else "partial")
         return dict(status="ok", scope="linked_channel_search_viewports", complete=False,
-                    search_coverage=coverage,
+                    search_coverage=coverage, next_cursor=visible_token + extra["next_cursor"] if extra["next_cursor"] else None,
                     displayed_total=total, pages=pages, stop=stop, gap_detected=extra["gap_detected"],
                     untrusted=True)
     overlaps = []
@@ -1610,6 +1764,77 @@ def open_device():
 def check_layout(device, kind, config):
     """Return only structural evidence from the same guards used by reads."""
     report = {"status": "matched", "layout": kind}
+    if kind == "new-message":
+        nodes = device.view()
+        root = control(nodes, "ami_parent_container")
+        parts = list(walk([root]))
+        dest = control(parts, "multi_select_dest_label")
+        recipient = control(parts, "multi_select_view")
+        editor = control(parts, "message_input_field")
+        bar = control(parts, "advanced_message_bottom_bar")
+        send = one(n for n in walk([bar]) if label(n) == "Send"
+                   and n.get("type") == "android.widget.Button")
+        require(all(device.visible(n) for n in (dest, recipient, editor, bar, send)))
+        require(label(dest) == "To:" and recipient.get("type") == "android.widget.EditText")
+        require(editor.get("type") == "android.widget.MultiAutoCompleteTextView")
+        require(one(n for n in nodes if n.get("focused")) is recipient)
+        require(recipient.get("text") == editor.get("text") == "" and not device.chips(nodes))
+        require(send.get("enabled") is False)
+        return report | {"recipient_focused": True, "send_enabled": False}
+    if kind == "create-workspace":
+        device.unlocked()
+        require(device.foreground() == SLACK)
+        raw = json.loads(device.cli("dump", "ui", "--format", "raw")["rawData"])
+        require(device.foreground() == SLACK)
+
+        def visible(nodes):
+            return [n for n in walk(nodes) if n.get("visible") and device.visible(n)]
+
+        def get(nodes, key):
+            return one(n for n in nodes if n.get("resource-id") == "com.Slack:id/" + key)
+
+        elements = visible(raw["hierarchy"])
+        check_surface([n for n in elements if n.get("resource-id")], "resource-id")
+        container = get(elements, "container")
+        contents = visible([container])
+        toolbar = visible([get(contents, "toolbar")])
+        for text in ("Create a channel", "Next"):
+            one(n for n in toolbar if n.get("text") == text)
+        listing = get(contents, "list")
+        rows = listing["children"]
+        require(get(visible([rows[0]]), "title").get("text") == "Workspace")
+        states = {}
+        for row in rows[1:]:
+            parts = visible([row])
+            name = get(parts, "workspace_name").get("text")
+            radio = get(parts, "accessory_radio_button")
+            require(name and name.strip() and name not in states)
+            require(radio.get("class") == "android.widget.RadioButton"
+                    and radio.get("checkable") is True and type(radio.get("checked")) is bool)
+            states[name] = radio["checked"]
+        selected = one(name for name, checked in states.items() if checked)
+        require(config is None or selected == config)
+        return report | {"visible_workspaces":len(states), "expected_selected":True if config else None}
+    if kind == "create-menu":
+        root = one(n for n in device.view() if n.get("identifier") == "android:id/content")
+        menu = one(root["children"])
+        require(device.visible(menu) and menu.get("type") == "android.view.View"
+                and menu.get("clickable") and menu.get("enabled", True))
+        known = {("Add to-do", "Create a task"): "add_todo",
+                 ("Channel", "Organize teams and work"): "channel",
+                 ("Message",): "message"}
+        found = []
+        for row in menu["children"]:
+            require(viewport(device, menu)(row) and row.get("type") == "android.view.View"
+                    and row.get("clickable") and row.get("enabled", True))
+            fields = row.get("children") or []
+            require(all(viewport(device, row)(c) and c.get("type") == "android.widget.TextView"
+                        for c in fields))
+            labels = tuple(map(label, fields))
+            require(labels in known and known[labels] not in found)
+            found.append(known[labels])
+        require(set(found) == set(known.values()))
+        return report | {"visible_actions": found}
     if kind == "search-tabs":
         bar = control(device.view(), "nav_search_tab_layout")
         require(device.visible(bar) and bar.get("type") == "android.widget.HorizontalScrollView")

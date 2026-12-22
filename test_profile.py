@@ -167,6 +167,42 @@ class QuerySuggestions(unittest.TestCase):
         self.assertNotIn("private detail", str(result))
         self.assertEqual(self.field["text"], "")
 
+    def candidate_frames(self, frames):
+        from unittest.mock import patch
+        original = reader.autocomplete_list
+        remaining = iter(frames)
+        def next_frame(*args, **kwargs):
+            listing = original(*args, **kwargs)
+            listing["children"] = [
+                n("sk_list_user_view", children=[n("text_primary", "Alice"),
+                  n("text_secondary", "∙ @" + handle)]) for handle in next(remaining)]
+            return listing
+        self.enterContext(patch.object(reader, "autocomplete_list", next_frame))
+
+    def test_wait_for_late_namesake(self):
+        self.candidate_frames([["alice"], ["alice","ali2"], ["alice","ali2"]])
+        result = reader.query_suggestions(self.d, "ali", "people")
+        self.assertEqual([p["handle"] for p in result["people"]], ["alice","ali2"])
+        self.assertEqual(self.d.fill.call_count, 2)
+
+    def test_late_duplicate_cannot_prove_unique_handle(self):
+        self.candidate_frames([["alice"]] + [["alice","alice"]] * 5)
+        with self.assertRaises(ValueError):
+            reader.query_suggestions(self.d, "alice", "user")
+        self.assertEqual(self.field["text"], "")
+
+    def test_unstable_match_not_accepted(self):
+        self.candidate_frames([["ali1"], ["ali2"]] * 3)
+        with self.assertRaises(ValueError):
+            reader.query_suggestions(self.d, "ali", "people")
+        self.assertEqual(self.field["text"], "")
+
+    def test_interrupted_match_not_accepted(self):
+        self.candidate_frames([["ali1"], []] * 3)
+        with self.assertRaises(ValueError):
+            reader.query_suggestions(self.d, "ali", "people")
+        self.assertEqual(self.field["text"], "")
+
     def test_people_invalid(self):
         for token in ("", "alice OR bob", "from:alice", "alice\n"):
             with self.assertRaises(ValueError):
@@ -194,3 +230,78 @@ class QuerySuggestions(unittest.TestCase):
             with self.assertRaises(ValueError):
                 reader.query_suggestions(self.d, q, "name")
         self.d.fill.assert_not_called()
+
+
+class FocusSuggestions(unittest.TestCase):
+    def setUp(self):
+        from unittest.mock import patch
+        self.enterContext(patch("time.sleep"))
+        self.d = Channel()
+        self.d.size = (780, 838)
+        self.field = dict(n("nav_search_text_input",""), clickable=True,
+                          type="android.widget.MultiAutoCompleteTextView")
+        bar = n("nav_search_bar", children=[self.field])
+        self.roots = [n("find_with_header_container", children=[bar]),
+                      n("recyclerview", children=[n("sk_list_user_view", children=[
+                          n("text_primary","Alice"), n("text_secondary","∙ @alice")])])]
+        self.d.view = lambda: list(walk(self.roots))
+        self.d.fill = Mock(side_effect=lambda value:self.field.update(text=value))
+        self.d.tap = Mock()
+
+    def query(self):
+        return reader.query_suggestions(self.d, "alice", "user", focus=True)
+
+    def test_focus_once(self):
+        self.d.tap.side_effect = lambda field:field.update(focused=True)
+        self.assertEqual(self.query()["display_name"], "Alice")
+        self.d.tap.assert_called_once_with(self.field)
+        self.assertEqual(self.field["text"], "")
+
+    def test_no_focus_no_typing(self):
+        with self.assertRaises(ValueError):
+            self.query()
+        self.d.tap.assert_called_once()
+        self.d.fill.assert_not_called()
+
+    def test_wrong_surface_or_busy(self):
+        for extra in (dict(n("other"), focused=True), n("message_input_field"), n("nav_search_tab_layout")):
+            self.roots.append(extra)
+            with self.assertRaises(ValueError):
+                self.query()
+            self.roots.pop()
+        self.field["text"] = "other"
+        with self.assertRaises(ValueError):
+            self.query()
+        self.d.tap.assert_not_called()
+        self.d.fill.assert_not_called()
+
+    def dispatch_query(self):
+        from unittest.mock import patch
+        from waydroid_slack_mcp import server as s
+        with patch.dict(s.schemas, {s.QUERY_HINTS: {}}), patch.dict(s.QUERY_TARGETS, {"user":"alice"}), \
+             patch.object(s, "locked"), patch.object(reader, "open_device", return_value=self.d):
+            return s.dispatch(s.QUERY_HINTS, {"kind":"user","focus":True})
+
+    def test_existing_query_is_not_an_empty_directory(self):
+        self.field.update(text="private input", focused=True)
+        self.assertEqual(self.dispatch_query(), {"status":"unavailable","reason":"search_field_occupied"})
+        self.d.fill.assert_not_called()
+        self.d.tap.assert_not_called()
+
+    def test_unchanged_cleanup_after_no_match(self):
+        self.field.update(focused=True)
+        self.roots[1]["children"] = []
+        self.assertEqual(self.dispatch_query(), {"status":"unavailable","reason":"suggestions_unverified"})
+        self.assertEqual(self.field["text"], "")
+
+    def test_not_search_and_concurrent_change_stay_generic(self):
+        self.field.update(focused=True, text="private input")
+        self.roots.append(n("message_input_field"))
+        generic = {"status":"unavailable","reason":"screen_unverified"}
+        self.assertEqual(self.dispatch_query(), generic)
+        self.d.fill.assert_not_called()
+        self.roots.pop()
+        self.field["text"] = ""
+        self.d.fill.side_effect = lambda _: self.field.update(text="changed")
+        self.assertEqual(self.dispatch_query(), generic)
+        self.d.fill.assert_called_once_with("alice")

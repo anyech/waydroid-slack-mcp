@@ -331,3 +331,34 @@ class BookingWindow(unittest.TestCase):
             ui.tap.assert_called_once_with(ui.ready.return_value, True)
             self.assertEqual(len(list(root.glob("*.pending"))), 1)
             ui.submit.assert_not_called()
+
+
+class DeliveryIdentity(unittest.TestCase):
+    def test_conflicting_links_are_not_delivery_proof(self):
+        import json
+        ts = f"{AT}.000001"
+        base = f"https://demo.slack.com/archives/C12345678/p{AT}000001"
+        for replay in (False, True):
+            for url in (base.replace("demo.", "wrong."), base.replace("C12345678", "C87654321"),
+                        base[:-1]+"2", base+f"?thread_ts={NOW}.000000&cid=C12345678",
+                        "not-a-link"):
+                with self.subTest(replay=replay, url=url), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    grant = dict(id="identity", digest=core.digest(REQ, {}),
+                                 profile={"mode":"channel", "host":"demo.slack.com"})
+                    token = core.sha(grant["id"].encode())
+                    for suffix in (".pending", ".done"):
+                        (root / (token + suffix)).write_text(grant["digest"])
+                    receipt = dict(message_ts=ts, permalink=url, digest=grant["digest"])
+                    path = root / (token + ".receipt")
+                    ui = Mock(receipt=receipt)
+                    ui.reconcile.return_value = True
+                    if replay:
+                        path.write_text(json.dumps(receipt))
+                    with patch("time.time", return_value=AT+10):
+                        result = core.reconcile(REQ, grant, root, root, ui)
+                    self.assertEqual(result["status"], "unknown")
+                    self.assertNotIn("permalink", result)
+                    self.assertEqual(path.exists(), replay)
+                    self.assertEqual(ui.reconcile.call_count, int(not replay))
+                    ui.submit.assert_not_called()

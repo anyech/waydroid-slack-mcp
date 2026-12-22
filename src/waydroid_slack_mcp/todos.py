@@ -29,7 +29,12 @@ def preview(operation, arguments, timezone):
     zone = ZoneInfo(timezone)
     args = arguments.copy()
     if operation == "create":
-        require(args.keys() <= {"title", "date_due", "channel_id", "message_ts"})
+        require(args.keys() <= {"title", "date_due", "channel_id", "message_ts", "permalink"})
+        if "permalink" in args:
+            from .core import message_reference
+            host, channel, stamp = message_reference(args.pop("permalink"), allow_reply=True)
+            require(args.get("channel_id", channel) == channel and args.get("message_ts", stamp) == stamp)
+            args.update(expected_host=host, channel_id=channel, message_ts=stamp)
         if "channel_id" in args or "message_ts" in args:
             require(re.fullmatch(r"[CDG][A-Z0-9]{7,}", args.get("channel_id", "")))
             require(re.fullmatch(r"[0-9]{10}\.[0-9]{6}", args.get("message_ts", "")))

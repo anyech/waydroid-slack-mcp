@@ -186,6 +186,18 @@ def walk(nodes):
         yield from walk(n.get("children") or [])
 
 
+class EmptySlackSurface(ValueError):
+    pass
+
+
+def check_surface(nodes, field="identifier"):
+    shells = {"android:id/content", "android:id/navigationBarBackground",
+              "com.Slack:id/action_bar_root", "com.Slack:id/container"}
+    if nodes and all(n.get(field) in shells and not label(n) and not n.get("clickable")
+                     for n in nodes):
+        raise EmptySlackSurface()
+
+
 def label(n):
     return n.get("text") or n.get("label") or n.get("contentDescription", "")
 
@@ -365,11 +377,14 @@ class Android:
                     else "slack_background"
                 }
             nodes = self.view()
+            check_surface(nodes)
             return report | {
                 "status": "reachable",
                 "package": SLACK,
                 "controls": len(nodes),
             }
+        except EmptySlackSurface:
+            return report | {"reason": "slack_surface_empty"}
         except (ValueError, KeyError, OSError, sp.SubprocessError, TypeError):
             return report | {
                 "reason": getattr(self, "issue", None) or "runtime_unavailable"

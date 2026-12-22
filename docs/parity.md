@@ -6,7 +6,11 @@ The adapter uses the Android app, not Slack API tokens or server receipts.
 
 - **Post and reply:** existing conversations with calibrated profiles.
   Includes opt-in native formatting and one-submit channel broadcasts.
-  Experimental same-day scheduling (Pacific device-tested; Eastern, Central and Mountain offline only) (plain text only); no channel creation or guaranteed delivery.
+  Scheduling is limited to plain text in channels and self-DMs. Same-day
+  Pacific delivery was observed on Android; Eastern, Central and Mountain
+  have offline tests only. Opt-in next-day selection within the same month
+  reached the Tomorrow confirmation screen, not a verified booking or delivery.
+  No channel creation or guaranteed delivery.
 - **Preview:** local formatting and mention ID preview (not identity verification). Optional native plain-text staging, no confirmed server-side draft persistence.
 - **Files:** local byte staging is not a private server upload. Native
   delivery supports up to four calibrated attachments with a message.
@@ -18,11 +22,15 @@ The adapter uses the Android app, not Slack API tokens or server receipts.
   coverage. A forward scan found both known replies in a two-reply thread.
 - **Search:** Android channel-scoped date search, zero matches, overlapping
   result pages and two recent post links were exercised. Workspace-wide
-  searches remain simulated. Visible results can omit clipped rows.
-- **Channels:** Android autocomplete matched a configured prefix. Channel
-  details and a native channel link were verified separately. Suggestions
-  do not certify IDs, archived-channel inclusion, membership or enumeration
-  by type and workspace.
+  searches remain simulated. Linked channel search can resume on the last
+  results screen. Two-process continuation and stale-screen rejection have
+  synthetic coverage only. Visible results can omit clipped rows.
+- **Channels:** on Android, an exact suggestion led to a test channel whose
+  ID was discovered without prefilling it. The adapter compared two copies
+  of the native link and checked the displayed workspace and channel name.
+  This can change read state before verification. Suggestions alone are not
+  identity evidence. Home scrolling exposed overlapping private unread names,
+  not stable IDs or an inventory of joined and archived conversations.
 - **People and profiles:** a self handle, partial name and later name token
   matched in autocomplete. The open self profile exposed the display name,
   job title and presence. No stable ID, email lookup, complete custom fields
@@ -389,3 +397,46 @@ digest on the open editor returned unavailable / screen_unverified. Neither
 result contained text. The operator restored Messages and verified an empty
 composer. This checks the navigation and rejection branches, not a successful
 nonblank read or the persistence of earlier content.
+
+### Native creation entry points (observation only)
+
+The Android Home button labeled Create new opened a menu offering
+Add to-do, Channel and Message. A structural CLI check matched the three
+rows; the menu was dismissed without selecting any. The public
+[channel instructions](https://slack.com/help/articles/201402297-Create-a-channel)
+distinguish naming, visibility and final creation. The
+[DM guide](https://slack.com/help/articles/212281468-Understand-direct-messages)
+describes composing, not proof that a separate conversation exists without
+a first message. Creation, recipients, permissions and side effects remain
+unverified. Do not use a send as a discovery probe.
+
+The native New message surface loaded from Home while the channel creation
+activity had previously shown only an empty shell. The recipient field was
+focused, both input texts were empty, and the Send button was marked clickable
+but disabled. The layout check matched and Home was restored without selecting
+a recipient or submitting. This does not establish general Slack connectivity,
+a channel creation failure cause, or conversation creation support.
+
+### Recipient lookup: no stable ID evidence from the new-message form
+
+On one Android session, the signed-in user's known handle was entered in
+the empty, focused To field. The standard and multi-window accessibility
+trees did not expose a matching Slack candidate. A key-event input control
+also produced no observable candidate, and no stable ID was verified.
+The empty form check passed after clearing each query. No recipient was
+selected, no body entered and no send attempted; Home was restored.
+
+This negative result does not establish account absence, a general client
+limitation, or the cause of the missing rows. Do not use the query text,
+an empty candidate set or sender-side autocomplete as a delivery identity.
+The previously observed search suggestion is a display-name/handle hint
+only. Conversation creation and recipient identity remain unverified.
+
+### Home selection and private unread rows
+
+Android exposed the selected state on the Home tab's parent, not its
+text node. The reader now requires that Home alone be selected and uses
+its tab container's top as the lower cutoff. A manual browse found more
+private unread rows and also rows marked only unread. The latter cannot
+be classified as public channels or direct messages from that label.
+Visible names alone do not establish membership or directory coverage.

@@ -201,3 +201,9 @@ navigation also replaces the clipboard. This is not a fallback from a
 failed deep link. Reconciliation never runs this search. A live solo-channel
 --locate-anchor with verify_thread=true matched an offscreen parent without
 a team ID. No live submission was part of this check.
+
+For ordinary message submissions and reconciliation, `unknown / receipt_conflict`
+means stored or newly observed evidence is inconsistent or unreadable.
+Do not resubmit, change the grant ID, or remove ledger files. Independently
+check the original target. A legacy completion without a receipt can still
+replay without a link; this is not a fresh device observation.

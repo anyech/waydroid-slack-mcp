@@ -247,3 +247,57 @@ class Links(unittest.TestCase):
         result=reader.scan(self.device,"demo",2,target=BASE,latest="1700000000.000003")
         self.assertEqual(result["pages"][0],[])
         self.assertEqual(result["chronological_index"],[[1,0]])
+
+
+@patch("time.sleep")
+class OverlapEvidence(unittest.TestCase):
+    def scan(self, authors, urls, author=""):
+        device = Channel()
+        device.size = (780, 838)
+        device.adb = device.tap = Mock()
+        device.copy_message_url = Mock(side_effect=urls)
+        def frame(name):
+            nodes = screen("same")
+            children = nodes[2]["children"][0]["children"]
+            if name is None:
+                children.pop()
+            else:
+                children[1]["text"] = name
+            return nodes
+        device.view = Mock(side_effect=[frame(name) for name in authors for _ in range(2)])
+        return reader.scan(device, "demo", len(urls), target=BASE, author=author)
+
+    def test_late_author_match(self, sleep):
+        result = self.scan([None,"Alex"], [A,A], "Alex")
+        self.assertEqual(result["chronological_index"], [[1,0]])
+        self.assertEqual(result["pages"][1][0]["author"], "Alex")
+
+    def test_clipped_author_does_not_duplicate(self, sleep):
+        for authors in ([None,"Alex"], ["Alex",None]):
+            result = self.scan(authors, [A,A])
+            self.assertEqual(result["chronological_index"], [[0,0]])
+
+    def test_conflicting_visible_authors(self, sleep):
+        with self.assertRaises(ValueError):
+            self.scan(["Alex","Sam"], [A,A], "Alex")
+
+    def test_conflicting_thread_origin(self, sleep):
+        with self.assertRaises(ValueError):
+            self.scan(["Alex","Alex"], [A+QUERY,A])
+
+    def test_resume_after_clipped_author(self, sleep):
+        listing = screen("same")[2]
+        hidden = {"text":"same", "ts":ROOT, "author":None}
+        visible = dict(hidden, author="Alex", attachment={"file_id":"F11111111"})
+        pages = iter([(listing,[hidden]),(listing,[visible])])
+        cursor = reader.page_checkpoint([], [hidden])
+        _, batches, _ = reader._paginate(Mock(),lambda:next(pages),
+            lambda row:row["author"]=="Alex", [], 1, cursor, "ts", swipe=Mock())
+        self.assertEqual(batches, [[visible]])
+
+    def test_attachment_conflict(self, sleep):
+        listing = screen("same")[2]
+        pages = iter((listing,[{"text":"same","ts":ROOT,"attachment":{"file_id":fid}}])
+                     for fid in ("F11111111","F22222222"))
+        with self.assertRaises(ValueError):
+            reader._paginate(Mock(),lambda:next(pages),lambda _:True,[],2,None,"ts",swipe=Mock())

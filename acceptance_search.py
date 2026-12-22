@@ -33,6 +33,31 @@ async def test(root):
         print("Native search: one simulated query, occupied screen and unapproved send denied")
 
 
+BASE = "https://demo.slack.com/archives/C12345678"
+
+
+async def linked(root):
+    params = StdioServerParameters(command=sys.executable, args=[__file__, root, "linked"],
+        env={"WAYDROID_SLACK_SEARCH_PROFILE": json.dumps({"channel": "demo"}),
+             "WAYDROID_SLACK_SCAN_SEARCH": "1", "WAYDROID_SLACK_SEARCH_LINK_TARGET": BASE})
+    args = dict(query="after:2026-12-19", pages=1, include_links=True)
+    name = "slack_search_messages"
+    async with stdio_client(params) as streams, ClientSession(*streams) as client:
+        await client.initialize()
+        first = (await client.call_tool(name, args)).structuredContent
+        assert first["pages"][0][0]["ts"] == "1700000000.000001"
+        args["cursor"] = first["next_cursor"]
+    async with stdio_client(params) as streams, ClientSession(*streams) as client:
+        await client.initialize()
+        denied = await client.call_tool(name, dict(args, include_links=False))
+        assert denied.structuredContent["reason"] == "invalid_scan_options"
+        second = (await client.call_tool(name, args)).structuredContent
+        assert second["pages"][0][0]["ts"] == "1700000000.000002"
+        assert second["search_coverage"]["verified"] == 1 and second["gap_detected"]
+        assert (await client.call_tool(name, args)).structuredContent["reason"] == "stale_cursor"
+    print("Linked search: two processes, one simulated scroll, stale checkpoint rejected")
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1:
         from test_workspace_search import view
@@ -63,7 +88,33 @@ if __name__ == "__main__":
 
         server.STATE = Path(sys.argv[1])
         server.reader.Channel = Device
+        if len(sys.argv) == 3:
+            from test_channel_search import ChannelSearch
+            fixture = ChannelSearch()
+            fixture.setUp()
+
+            class Results(Device):
+                stamp = 1
+
+                def view(self):
+                    nodes = fixture.screen(fixture.query, True)
+                    server.reader.control(nodes, "recyclerview")["rect"].update(width=300,height=400)
+                    return nodes
+
+                def adb(self, *args):
+                    if args == ("shell", "wm size"):
+                        return "Physical size: 780x838"
+                    assert args[1].startswith("input swipe ") and Results.stamp == 1
+                    Results.stamp += 1
+
+            def resolve(*args, **kwargs):
+                return dict(author="Alex", text="sample", ts=f"1700000000.{Results.stamp:06}",
+                            permalink=BASE+f"/p1700000000{Results.stamp:06}")
+
+            server.reader.Channel = Results
+            server.reader.resolve_search = resolve
         asyncio.run(server.serve())
     else:
         with tempfile.TemporaryDirectory() as tmp:
             asyncio.run(test(tmp))
+            asyncio.run(linked(tmp))

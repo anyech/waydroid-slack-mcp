@@ -122,3 +122,95 @@ class SearchTabs(unittest.TestCase):
         hidden["rect"]["x"] = 900
         self.assertEqual(check(active, hidden)["tabs"], ["Messages"])
         device.tap.assert_not_called()
+
+
+class CreateMenu(unittest.TestCase):
+    def test_native_menu_only(self):
+        from test_channel import n
+        from waydroid_slack_mcp.android import walk
+        device = Channel()
+        device.size = (780, 838)
+        device.tap = device.fill = device.adb = Mock()
+        def row(*labels):
+            fields = [dict(n("", text), type="android.widget.TextView") for text in labels]
+            return dict(n("", children=fields), type="android.view.View", clickable=True)
+        todo = row("Add to-do", "Create a task")
+        channel = row("Channel", "Organize teams and work")
+        message = row("Message")
+        def inspect(*items):
+            menu = dict(n("", children=list(items)), type="android.view.View", clickable=True)
+            root = dict(n("content", children=[menu]), identifier="android:id/content")
+            device.view = Mock(return_value=list(walk([root])))
+            return reader.check_layout(device, "create-menu", None)
+        self.assertEqual(inspect(todo, channel, message),
+                         dict(status="matched", layout="create-menu",
+                              visible_actions=["add_todo","channel","message"]))
+        for rows in ((todo, channel, channel, message), (todo, dict(channel, enabled=False), message),
+                     (todo, row("Channel","Other"), message), (todo, n("msg_text","Channel"), message)):
+            with self.assertRaises(ValueError):
+                inspect(*rows)
+        device.tap.assert_not_called()
+
+
+class CreateWorkspace(unittest.TestCase):
+    def test_workspace_gate(self):
+        device = Channel()
+        device.size = (780, 838)
+        device.unlocked = Mock()
+        device.foreground = Mock(return_value="com.Slack")
+        device.tap = device.fill = device.adb = Mock()
+
+        def node(key, text="", children=None, **kwargs):
+            return {"resource-id":"com.Slack:id/"+key, "text":text, "visible":True,
+                    "rect":dict(x=10,y=100,width=200,height=40), "children":children or [], **kwargs}
+
+        def inspect(names, states, expected=None):
+            rows = [node("title","Workspace")]
+            for name, state in zip(names, states):
+                radio = node("accessory_radio_button",checkable=True,checked=state)
+                radio["class"] = "android.widget.RadioButton"
+                rows.append(node("",children=[node("workspace_name",name), radio]))
+            toolbar = node("toolbar",children=[node("","Create a channel"),node("","Next")])
+            raw = {"hierarchy":[node("container",children=[toolbar,node("list",children=rows)])]}
+            device.cli = Mock(return_value={"rawData":json.dumps(raw)})
+            return reader.check_layout(device, "create-workspace", expected)
+
+        names = ["First", "Second"]
+        result = inspect(names, [True, False], "First")
+        self.assertTrue(result["expected_selected"])
+        self.assertEqual(result["visible_workspaces"], 2)
+        self.assertNotIn("First", str(result))
+        self.assertIsNone(inspect(names,[True,False])["expected_selected"])
+        for states in ([False, False], [True, True], [True, None], [False, True]):
+            with self.assertRaises(ValueError):
+                inspect(names,states,"First")
+        with self.assertRaises(ValueError):
+            inspect(["First","First"],[True,False],"First")
+        device.tap.assert_not_called()
+
+
+class ComposeSurface(unittest.TestCase):
+    def test_new_message(self):
+        from test_channel import n
+        from waydroid_slack_mcp.android import walk
+        d = Channel()
+        d.size = (780, 838)
+        d.tap = d.fill = d.adb = Mock()
+        to = dict(n("multi_select_view"), label="Recipient field", type="android.widget.EditText", focused=True)
+        editor = dict(n("message_input_field"), type="android.widget.MultiAutoCompleteTextView")
+        send = dict(n("", "Send"), type="android.widget.Button", enabled=False, clickable=True)
+        bottom = n("advanced_message_bottom_bar", children=[send])
+        root = n("ami_parent_container", children=[n("multi_select_dest_label","To:"), to, bottom, editor])
+        d.view = lambda: list(walk([root]))
+        result = reader.check_layout(d,"new-message",None)
+        self.assertEqual(result, {"status":"matched","layout":"new-message",
+                                  "recipient_focused":True, "send_enabled":False})
+        for node, attribute, value in ((to,"text","someone"), (editor,"text","private"),
+                                       (editor,"focused",True), (send,"enabled",True),
+                                       (send,"enabled",None), (to,"focused",False)):
+            original = node.get(attribute)
+            node[attribute] = value
+            with self.assertRaises(ValueError):
+                reader.check_layout(d,"new-message",None)
+            node[attribute] = original
+        d.tap.assert_not_called()

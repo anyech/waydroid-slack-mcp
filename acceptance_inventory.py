@@ -81,15 +81,17 @@ async def main():
     edit_delta = compare(read_canvas, editable)
     assert edit_delta["extra"] == ["slack_replace_canvas_text"]
     assert not edit_delta["changed"] and not edit_delta["missing"]
-    switches.update(WAYDROID_SLACK_CHANNEL_PREFIX="demo-", WAYDROID_SLACK_PROFILE_NAME="Example",
+    switches.update(WAYDROID_SLACK_HOME_WORKSPACE="Example", WAYDROID_SLACK_CHANNEL_PREFIX="demo-", WAYDROID_SLACK_PROFILE_NAME="Example",
                     WAYDROID_SLACK_SUGGESTION_HANDLE="alice")
     directory = await discover(True, overrides=switches)
     assert set(directory) - set(editable) == {
-        "slack_read_channel_suggestions", "slack_read_visible_profile", "slack_read_user_suggestion"}
+        "slack_list_visible_home_channels", "slack_read_channel_suggestions", "slack_read_visible_profile", "slack_read_user_suggestion"}
     assert not set(editable) - set(directory)
     switches["WAYDROID_SLACK_QUERY_SUGGESTIONS"] = "1"
     interactive = await discover(True, overrides=switches)
     assert set(interactive) == set(directory) | {"slack_query_suggestions"}
+    focused = await discover(True, overrides=switches | {"WAYDROID_SLACK_FOCUS_SEARCH":"1"})
+    assert compare(interactive, focused)["changed"] == ["slack_query_suggestions"]
     switches["WAYDROID_SLACK_CUSTOM_EMOJI"] = "1"
     emojis = await discover(True, overrides=switches)
     assert set(emojis) == set(interactive) | {"slack_list_visible_custom_emoji"}
@@ -113,8 +115,13 @@ async def main():
     switches["WAYDROID_SLACK_NAVIGATE_CHANNEL"] = "discover"
     discovery = await discover(True, overrides=switches)
     assert compare(navigation, discovery)["changed"] == []
+    switches["WAYDROID_SLACK_SCAN_HOME"] = "1"
+    home_scan = await discover(True, overrides=switches)
+    assert compare(discovery, home_scan)["changed"] == ["slack_list_visible_home_channels"]
     switches["WAYDROID_SLACK_SCAN_ALLOWLIST"] = "{}"
     restricted = await discover(True, overrides=switches)
+    isolated = await discover(True, overrides=switches | {"WAYDROID_SLACK_CHANNEL_TARGETS": "invalid"})
+    assert isolated == restricted
     assert set(restricted) == {"slack_check_health", "slack_scan_channel", "slack_scan_thread"}
     report = {"local_optional_vs_default": delta, "behavior_verified": False,
               "local_tool_counts": {"default":len(default), "optional":len(extended),

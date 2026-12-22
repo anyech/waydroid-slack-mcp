@@ -13,6 +13,22 @@ from .scheduling import plan, schedule
 from contextlib import contextmanager
 
 
+def message_reference(url, *, allow_reply=False):
+    """Return the exact linked message, never substitute its thread root."""
+    if not isinstance(url, str):
+        raise ValueError("invalid_permalink")
+    match = re.fullmatch(
+        r"https://([a-z0-9-]+(?:\.enterprise)?\.slack\.com)/archives/([CDG][A-Z0-9]{7,})/"
+        r"p([0-9]{10})([0-9]{6})(?:\?thread_ts=([0-9]{10}\.[0-9]{6})&cid=\2)?", url)
+    if not match:
+        raise ValueError("invalid_permalink")
+    host, channel, sec, sub, root = match.groups()
+    stamp = sec + "." + sub
+    if root and (root > stamp or (root != stamp and not allow_reply)):
+        raise ValueError("invalid_thread_target")
+    return host, channel, stamp
+
+
 def sha(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -98,37 +114,60 @@ def check_expiry(grant):
     return True
 
 
-def confirmed(done, fingerprint, ui=None, source=None):
+def receipt_matches(receipt, req, profile):
+    if not isinstance(receipt, dict):
+        return False
+    url = receipt.get("permalink")
+    parent = req.get("thread_ts")
+    try:
+        host, channel, ts = message_reference(url, allow_reply=bool(parent))
+    except ValueError:
+        return False
+    if (host != profile.get("host", host) or host != req.get("expected_host", host)
+            or channel != req["channel_id"] or ts != receipt.get("message_ts")
+            or ts != req.get("ts", ts)):
+        return False
+    # Legacy, unpinned receipts may lack the thread query string.
+    if parent and ("host" in profile or "?" in url):
+        if ts <= parent or not url.endswith(f"?thread_ts={parent}&cid={channel}"):
+            return False
+    return receipt.get("broadcast_confirmed", False) is req.get("reply_broadcast", False)
+
+
+def confirmed(done, fingerprint, req, profile, ui=None, source=None):
     result = {"status": "confirmed"}
+    conflict = {"status": "unknown", "reason": "receipt_conflict"}
     path = done.with_suffix(".receipt")
+    saved = None
+    if path.exists():
+        try:
+            saved = json.loads(path.read_text())
+        except (ValueError, OSError):
+            return conflict
+        if not receipt_matches(saved, req, profile) or saved.get("digest") != fingerprint:
+            return conflict
     if ui is None:
         result["replayed"] = True
-        if path.is_file():
-            try:
-                saved = json.loads(path.read_text())
-                if saved["digest"] == fingerprint:
-                    result.update({k: saved[k] for k in ("message_ts", "permalink")})
-                    if saved.get("broadcast_confirmed") is True:
-                        result["broadcast_confirmed"] = True
-            except (ValueError, KeyError, TypeError, OSError):
-                pass
+        observed = saved
     else:
         result["evidence"] = source
         observed = getattr(ui, "receipt", None)
         if isinstance(observed, dict):
-            result.update({k: observed[k] for k in ("message_ts", "permalink")})
-            if observed.get("broadcast_confirmed") is True:
-                result["broadcast_confirmed"] = True
-            if path.exists():
-                # The process may have died between durable receipt and done.
-                saved = json.loads(path.read_text())
-                if saved["digest"] != fingerprint or any(
-                    saved.get(k) != result.get(k)
-                    for k in ("message_ts", "permalink", "broadcast_confirmed")
-                ):
-                    return {"status": "unknown", "reason": "receipt_conflict"}
-            else:
-                durable(path, json.dumps(dict(result, digest=fingerprint)))
+            if not receipt_matches(observed, req, profile):
+                return conflict
+        elif saved is not None:
+            return conflict
+    if isinstance(observed, dict):
+        result.update({k: observed[k] for k in ("message_ts", "permalink")})
+        if observed.get("broadcast_confirmed") is True:
+            result["broadcast_confirmed"] = True
+        if saved is not None:
+            # The process may have died between durable receipt and done.
+            if saved["permalink"] != observed["permalink"]:
+                return conflict
+        else:
+            durable(path, json.dumps(dict(result, digest=fingerprint)))
+    if ui is not None:
         durable(done, fingerprint)
     return result
 
@@ -194,7 +233,7 @@ def execute(req, grant, root, state, ui):
                         return {"status": observed, "replayed": True}
                     if scheduled:
                         return {"status": "scheduled", "post_at": req["post_at"], "replayed": True}
-                    return confirmed(done, fingerprint)
+                    return confirmed(done, fingerprint, req, grant["profile"])
                 if scheduled:
                     return pending_schedule
                 if draft:
@@ -283,7 +322,7 @@ def execute(req, grant, root, state, ui):
                 "verify": (end - sent) // 1000000,
             }
             outcome = (
-                confirmed(done, fingerprint, ui, "native_ui")
+                confirmed(done, fingerprint, req, grant["profile"], ui, "native_ui")
                 if verified
                 else {"status": "unknown", "reason": "reconcile_before_retry"}
             )
@@ -365,7 +404,11 @@ def reconcile(req, grant, root, state, ui):
                     observed = ui.receipt
                 ts = observed["message_ts"]
                 url = observed["permalink"]
-                if not re.fullmatch(r"[0-9]{10}\.[0-9]{6}", ts) or not url:
+                # Check the native link on both initial observation and replay.
+                # Scheduled posts cannot be replies to another message.
+                host, channel, linked_ts = message_reference(url)
+                if (channel != req["channel_id"] or linked_ts != ts
+                        or grant["profile"].get("host", host) != host):
                     return unknown
                 delay = int(ts.replace(".", "")) - due * 1000000
                 if delay < 0:
@@ -379,7 +422,7 @@ def reconcile(req, grant, root, state, ui):
                 if done.read_text() == fingerprint:
                     if draft:
                         return {"status": "draft_staged", "replayed": True}
-                    return confirmed(done, fingerprint)
+                    return confirmed(done, fingerprint, req, grant["profile"])
                 return unknown
             if draft:
                 if ui.check_draft(req, grant["profile"]) is not True:
@@ -391,7 +434,7 @@ def reconcile(req, grant, root, state, ui):
                 int(stamp) if re.fullmatch(r"[1-9][0-9]{15}", stamp) else None
             )
             if ui.reconcile(req, grant["profile"]):
-                return confirmed(done, fingerprint, ui, "native_ui_reconcile")
+                return confirmed(done, fingerprint, req, grant["profile"], ui, "native_ui_reconcile")
     except BlockingIOError:
         return reject("device_busy")
     except Exception:  # noqa: BLE001 — never leak message text or invite a resend

@@ -142,6 +142,11 @@ changed view fails the scan; the UI or clipboard may still have changed.
 Results include channel, ts, permalink and, for replies, thread_ts. Repeated
 IDs across screens are returned once. Display names are not user IDs.
 Linked channel and thread scans preserve the original viewport order.
+With link verification, an author filter can match on a later overlapping
+page when the first view omitted the author. Conflicting visible authors,
+thread origins or verified attachment identities for the same timestamp
+reject the batch rather than merging incompatible observations.
+
 To read oldest first, iterate `chronological_index`: each zero-based
 `[page, row]` refers to `pages[page][row]` in this response after filtering.
 The optional thread parent is separate. Sorting neither repairs gaps nor
@@ -527,6 +532,18 @@ timestamps in this call (`verified`) with Slack's displayed count
 (`visible_total`). Neither `count_matched` nor an absence of gaps proves
 exhaustiveness. A scan starting mid-list can report `partial` even at the end.
 
+To continue a linked search, leave the last results screen open and pass
+its non-null `next_cursor` as `cursor` with the same query, `pages` and
+`include_links:true`. The first check compares the query, channel target,
+total and visible rows (including date and time labels) before opening hits.
+Only a matching screen proceeds to native permalink verification before
+scrolling. A mismatch aborts continuation. Older single-digest search
+cursors return `stale_cursor`; obtain a new checkpoint with a fresh scan
+on the intended results page. The boundary is not
+returned or counted again. Coverage counts newly returned rows per call;
+deduplicate older batches by channel and timestamp. A null cursor is not
+proof of exhaustion. Continuation has synthetic cross-process coverage only.
+
 A Waydroid test in a single-member private channel returned two unique
 hits on page one and two more on page two. An overlapping broadcast reply
 appeared once. Slack displayed eight results; this verified deduplication,
@@ -814,12 +831,24 @@ Set WAYDROID_SLACK_QUERY_SUGGESTIONS=1 and one or both of the handle and
 prefix settings above. Call `slack_query_suggestions` with `{"kind":"user"}`
 or `{"kind":"channel"}`. The tool types only the configured token into an
 already focused empty search field. It does not press Enter or select a row.
-It waits for matching visible suggestions, then clears only the unchanged
+It requires two consecutive identical matching results within six reads.
+This does not prove the directory is complete. It clears only the unchanged
 query and checks for an empty field. On interruption inspect the field;
 a query may remain. Slack may process or remember typed searches.
+A verified nonempty field returns `search_field_occupied` without tapping,
+typing or clearing. Leave the existing query alone. If no stable match is
+verified within the read budget and cleanup succeeds, the tool returns
+`suggestions_unverified`, not a claim that the account or channel is absent.
+A changed field or unknown screen returns `screen_unverified`.
 The caller cannot supply arbitrary query text. Suggestions do not establish
 stable identity or complete directory coverage. A live Android session
 returned the self handle and test channel in consecutive calls.
+
+Optional WAYDROID_SLACK_FOCUS_SEARCH=1 permits `"focus":true` on the
+Search landing page. The tool may tap the empty search field once and must
+verify unique focus before typing. A live check acquired focus and cleared
+the query but did not find the configured channel. An unverified result
+does not establish that the channel is absent.
 
 For partial people lookup set WAYDROID_SLACK_PEOPLE_PREFIX separately
 (1–80 ASCII letters, digits, dots, underscores or hyphens) and enable
@@ -900,7 +929,9 @@ With the details profile and exact channel link configured, enable
 WAYDROID_SLACK_NAVIGATE_CHANNEL=1 and call slack_read_channel_details with
 `{"from_search":true}` instead of from_channel. Start with a focused empty
 Slack search box or the exact retained channel query. The tool fills only an empty box, checks
-a unique visible exact channel row twice and opens it once. It then checks
+a unique visible exact channel row twice and opens it once. A second matching
+channel name in the loaded list blocks navigation even when its row is
+cropped, disabled or lacks an icon. It then checks
 the native link and workspace display name and returns to channel Messages.
 It never submits a search, joins a channel or sends a message. Slack may
 remember the query or mark a channel read **before** its ID can be checked.
@@ -1000,3 +1031,132 @@ and stable editor snapshots. The result contains only status, link_sha256
 and text_exposed. It does not save or authorize anything automatically.
 Keep the digest private. Compare a fresh observation after reopening;
 a matching link is not a document revision or server persistence proof.
+
+### Inspect the open Create new menu
+
+On a calibrated English Android Home screen, open Create new manually and
+run `uv run --locked waydroid-slack-mcp --check-layout create-menu`.
+It checks the visible action rows and returns only their fixed names.
+No menu selection, recipient selection, form entry or submission occurs.
+A device showed Add to-do, Channel and Message. This is not evidence of
+permission or the ability to create channels, group DMs or tasks.
+
+### Multi-workspace creation preflight
+
+On the English Create a channel workspace selector run
+`uv run --locked waydroid-slack-mcp --check-layout create-workspace`.
+Optionally set WAYDROID_SLACK_EXPECT_WORKSPACE to an exact display name.
+This reads the raw native radio states without selecting a workspace or
+pressing Next. It rejects ambiguous names, missing check states, multiple
+selections or a configured mismatch. Without an expected name the result
+reports only structural evidence, not target approval or a stable team ID.
+A live Android session showed the selector before the channel naming form.
+No channel was created.
+
+### Offline channel creation preview
+
+Before touching Android, validate an explicit workspace display name,
+channel name and privacy choice. For example:
+
+```sh
+printf '%s' '{"workspace":"Example","name":"release-review","is_private":true}' |
+  uv run --locked waydroid-slack-mcp --preview-channel
+```
+
+This uses the [documented naming rules](https://docs.slack.dev/reference/methods/conversations.create/#naming)
+with an ASCII subset: 1–80 lowercase letters, digits, underscores or
+hyphens, including at least one letter or digit. No automatic rewriting.
+Duplicate keys and unspecified privacy are rejected. A successful preview
+echoes the validated values; keep stdout private. It is not approval.
+`available: null` means that name availability, workspace identity and
+permission remain unknown. No Slack request, device access or creation.
+
+With the native workspace selection step already open, use the same
+stdin as --preview-channel with `--check-channel-target`. The command
+validates the proposed name and explicit privacy locally before access,
+then under the device lock requires the selected workspace display name
+to match the request exactly. It never taps Next or submits and returns
+no names. A workspace_matched result does not attest a stable workspace
+ID, check the Android name or privacy fields, confirm name availability,
+or authorize creation. Restricted scan mode cannot run this check.
+
+A foreground Slack activity with only Android layout containers is not
+usable. Health and --check-channel-target report slack_surface_empty for
+the observed empty shell. This is not evidence of a workspace mismatch,
+permission denial or network failure. No automatic restart or submission
+is performed. A device showed this on the creation screen while ADB was
+connected; returning to Home restored normal reachability.
+
+### New message screen check
+
+On the English Android New message screen run
+`uv run --locked waydroid-slack-mcp --check-layout new-message`.
+The check requires distinct To and body fields with empty text, focus on
+the recipient field, and an explicitly disabled Send button. A recipient
+accessibility description is not typed text. This does not identify selected
+recipients, certify a new DM, or authorize sending. No typing or taps occur.
+
+### Preview a message-linked to-do
+
+For `--preview-todo create`, arguments may contain a canonical Slack
+`permalink` instead of channel_id and message_ts. A thread reply URL
+identifies the reply itself, not the root. Conflicting IDs, an unrelated
+cid, unexpected parameters and file links are rejected. expected_host is
+a local binding for later verification, not proof of membership. No task
+is created. [Slack's mobile instructions](https://slack.com/help/articles/55757634348435-Later-is-now-To-dos)
+describe tapping To-dos as a creation action, not a read-only status check.
+
+### Visible Home channel names (optional)
+
+Set WAYDROID_SLACK_HOME_WORKSPACE to the exact workspace display label.
+With Slack Home open, call slack_list_visible_home_channels with {}.
+It inspects the Android accessibility tree without tapping or scrolling.
+On the calibrated English layout, names must agree with the private unread
+content description on the same visible row. Repeated names are preserved.
+No qualifying rows means unverified, not an empty workspace. A live check
+returned six names and rejected a different workspace label.
+This output is partial and untrusted, not proof of membership, stable
+channel IDs, archived coverage, or the absence of other channels.
+
+To allow scrolling, also set WAYDROID_SLACK_SCAN_HOME=1 and request
+`{"pages":3}` (maximum 8). Multiple pages return separate name arrays
+instead of a single names field. The tool scrolls only within a continuous
+stack of verified rows, leaving Home at the resulting position. It stops on
+repeated names in the same order or insufficient scrolling space. Neither
+proves exhaustion. Overlap is retained; names are not stable IDs.
+A changed workspace label or unverified page rejects the whole batch.
+The gesture stays in a contiguous group of at least three verified rows
+spanning at least 150 pixels, never crossing a section gap. A live two-page
+MCP check returned six and seven labels with six shared names, not verified IDs.
+
+### Multiple pinned channel targets (optional)
+
+Instead of configuring a single details profile or channel scan, set
+`WAYDROID_SLACK_CHANNEL_TARGETS` to a private JSON object. For example:
+
+```json
+{"alpha":{"workspace":"Example","channel":"alpha-room","link":"https://demo.slack.com/archives/C00000001"},"beta":{"workspace":"Example","channel":"beta-room","link":"https://demo.slack.com/archives/C00000002"}}
+```
+
+This enables **both** details and linked history for every listed channel.
+All clients of that server can select every alias; aliases are visible in
+tool discovery. Use a separate process for different access scopes. Do not
+combine with single-channel details, discovery host or channel scan settings.
+Restricted scan mode ignores the catalog. Write permissions do not change.
+
+Start on the intended channel message page with an empty composer. Call
+`slack_read_channel_details` with `{"alias":"alpha"}` or `slack_scan_channel`
+with `{"alias":"beta","include_links":true,"pages":2}`. The caller selects
+a pin, not a URL. The tool checks the channel link and workspace before
+returning data, changes the view and overwrites the clipboard. It does not
+switch channels by default. Resume with the same alias and its cursor;
+reopening details may move the view and invalidate the cursor. Results
+are partial. The multi-target workflow has synthetic stdio coverage only.
+
+For optional alias navigation, set WAYDROID_SLACK_NAVIGATE_CHANNEL=1
+for details and additionally WAYDROID_SLACK_SCAN_FROM_SEARCH=1 for history.
+Pass `"from_search":true` from a focused empty autocomplete field or an
+exact retained channel query. Never combine navigation with a cursor.
+A unique candidate opens before workspace and link verification, which
+can change read state. This neither switches workspaces nor replaces a
+different query. Do not enable navigation if those effects are unacceptable.
