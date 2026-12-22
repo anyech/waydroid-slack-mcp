@@ -94,3 +94,31 @@ class Layout(unittest.TestCase):
         self.device.view.side_effect=lambda:[n("msg_text","Create a List Item")]
         with self.assertRaises(ValueError):
             check()
+
+class SearchTabs(unittest.TestCase):
+    def test_search_tabs(self):
+        from test_channel import n
+        device = Channel()
+        device.size = (780, 838)
+        device.tap = device.fill = device.adb = Mock()
+        def tab(title, selected=False):
+            child = dict(n("", title), selected=selected, type="android.widget.TextView")
+            return dict(n("", title, [child]), type="android.widget.LinearLayout",
+                        selected=selected, clickable=not selected)
+        def check(*tabs):
+            bar = dict(n("nav_search_tab_layout", children=list(tabs)),
+                       type="android.widget.HorizontalScrollView")
+            device.view = Mock(return_value=[n("msg_text","People 9"), bar])
+            return reader.check_layout(device, "search-tabs", None)
+        active = tab("Messages 45", True)
+        people = tab("People 14")
+        self.assertEqual(check(active, people), {"status":"matched", "layout":"search-tabs",
+                         "tabs":["Messages","People"], "active":"Messages"})
+        for items in ((active, people, people), (active, tab("Channels 1", True)),
+                      (people,), (active, dict(people, text="Channels 4"))):
+            with self.assertRaises(ValueError):
+                check(*items)
+        hidden = tab("Channels 7")
+        hidden["rect"]["x"] = 900
+        self.assertEqual(check(active, hidden)["tabs"], ["Messages"])
+        device.tap.assert_not_called()

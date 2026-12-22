@@ -209,3 +209,125 @@ class ScheduleZones(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         schedule(ui,AT,None,"America/New_York")
                     self.assertNotIn((confirm,),[c.args for c in ui.tap.call_args_list])
+
+    def test_calendar_day_not_elapsed_day(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        from waydroid_slack_mcp.scheduling import ZONE_NAMES
+        for zone in ZONE_NAMES:
+            def stamp(month, day, hour, minute):
+                return int(datetime(2026, month, day, hour, minute,
+                                    tzinfo=ZoneInfo(zone)).timestamp())
+            with self.subTest(zone=zone):
+                start = stamp(11, 1, 0, 5)
+                late = stamp(11, 1, 23, 55)
+                self.assertGreater(late - start, 86400)
+                self.assertEqual(plan(late, start, zone), ("11", 55, "11:55 PM"))
+                spring = stamp(3, 8, 0, 5)
+                midnight = stamp(3, 9, 0, 0)
+                self.assertLess(midnight - spring, 86400)
+                with self.assertRaises(ValueError):
+                    plan(midnight, spring, zone)
+                with self.assertRaises(ValueError):
+                    plan(stamp(11, 2, 0, 0), late, zone)
+
+
+class Tomorrow(unittest.TestCase):
+    def test_scope(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        def stamp(day, hour):
+            return int(datetime(2026, 12, day, hour, tzinfo=ZoneInfo("America/Los_Angeles")).timestamp())
+        now = stamp(22, 1)
+        target = stamp(23, 21)
+        with self.assertRaises(ValueError):
+            plan(target, now)
+        self.assertEqual(plan(target, now, allow_tomorrow=True), ("9", 0, "9:00 PM"))
+        for at, start in [(stamp(24, 1), now), (stamp(31, 23)+3600, stamp(31, 22))]:
+            with self.assertRaises(ValueError):
+                plan(at, start, allow_tomorrow=True)
+
+    @patch("time.time", return_value=NOW)
+    def test_calendar_and_final_day(self, clock):
+        from waydroid_slack_mcp.scheduling import ZONE_LABEL
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        day = datetime.fromtimestamp(AT+86400, ZoneInfo("America/Los_Angeles"))
+        def node(text, y=0):
+            return dict(text=text, clickable=True, rect=dict(x=0,y=y,width=20,height=20))
+        for final in ("Today","Tomorrow"):
+            ui = Mock(spec=Channel)
+            ui.visible.return_value = True
+            confirm = node("Schedule message",730)
+            dial = [node("Select time"), node("Select minutes"), node("OK")]
+            ui.view.side_effect = [
+                [node(ZONE_LABEL), node("Schedule message"), node("Custom time")],
+                [node(ZONE_LABEL), node("Today"), node("10:00 PM")],
+                [node("Select date"),node(day.strftime("%A, %B %-d, %Y"))],
+                [node("Select date"),node(day.strftime("%b %-d, %Y")),node("OK")],
+                [node(ZONE_LABEL),node("Tomorrow"),node("10:00 PM")],
+                [node("Select time"),node("Select hour"),node("PM")],
+                [node("9 o'clock")],dial,
+                [node(ZONE_LABEL),node(final),node("9:13 PM",600),node("Schedule message"),confirm],
+                [node("Your message will be sent tomorrow at 9:13 PM. See all scheduled messages")]]
+            with patch("waydroid_slack_mcp.scheduling.set_minute",return_value=dial):
+                if final == "Tomorrow":
+                    self.assertTrue(schedule(ui,AT+86400,None,allow_tomorrow=True))
+                    self.assertEqual(ui.tap.call_args.args,(confirm,))
+                else:
+                    with self.assertRaises(ValueError):
+                        schedule(ui,AT+86400,None,allow_tomorrow=True)
+                    self.assertNotIn((confirm,),[c.args for c in ui.tap.call_args_list])
+
+    def test_midnight_during_preparation(self):
+        ui = Mock(spec=Channel)
+        with patch("time.time", side_effect=[NOW, NOW, NOW+14400]):
+            with self.assertRaises(ValueError):
+                schedule(ui, AT+86400, None, allow_tomorrow=True)
+        ui.tap.assert_not_called()
+
+    def test_wrong_calendar_date(self):
+        from waydroid_slack_mcp.scheduling import ZONE_LABEL
+        ui = Mock(spec=Channel)
+        ui.visible.return_value = True
+        def item(text):
+            return dict(text=text, clickable=True)
+        ui.view.side_effect = [
+            [item(ZONE_LABEL), item("Schedule message"), item("Custom time")],
+            [item(ZONE_LABEL), item("Today")],
+            [item("Select date"), item("Wednesday, December 23, 2026")]]
+        with patch("time.time", return_value=NOW), self.assertRaises(ValueError):
+            schedule(ui, AT+86400, None, allow_tomorrow=True)
+        self.assertEqual(ui.tap.call_count, 3)
+
+
+class BookingWindow(unittest.TestCase):
+    def test_window_expires_while_composing(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("time.time", return_value=NOW) as clock:
+            root = Path(tmp)
+            grant = dict(id="slow-compose", digest=core.digest(REQ, {}), profile={})
+            ui = Mock()
+
+            def prepare(*args):
+                clock.return_value = AT - 59
+                return True
+
+            ui.prepare.side_effect = prepare
+            outcome = core.execute(REQ, grant, root, root, ui)
+            self.assertEqual(outcome, {"status": "not_submitted",
+                                       "reason": "schedule_window_elapsed_check_draft"})
+            self.assertFalse(list(root.glob("*.pending")))
+            ui.tap.assert_not_called()
+            ui.submit.assert_not_called()
+
+    def test_timeout_on_first_long_press_remains_pending(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("time.time", return_value=NOW):
+            root = Path(tmp)
+            grant = dict(id="long-press", digest=core.digest(REQ, {}), profile={})
+            ui = Mock()
+            ui.tap.side_effect = TimeoutError()
+            for _ in range(2):
+                self.assertEqual(core.execute(REQ, grant, root, root, ui)["status"], "schedule_unknown")
+            ui.tap.assert_called_once_with(ui.ready.return_value, True)
+            self.assertEqual(len(list(root.glob("*.pending"))), 1)
+            ui.submit.assert_not_called()

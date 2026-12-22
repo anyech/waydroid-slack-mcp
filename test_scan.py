@@ -248,3 +248,109 @@ class ThreadBeginning(unittest.TestCase):
         self.assertEqual(sum(map(len,result["pages"])),2)
         self.assertEqual(ui.adb.call_count,9)
         self.assertFalse(result["complete"])
+
+
+class SearchStart(unittest.TestCase):
+    def setUp(self):
+        self.profile = dict(channel="demo", workspace="Example")
+        self.link = "https://example.slack.com/archives/C12345678"
+        self.open = self.enterContext(patch.object(reader, "open_device"))
+        self.verify = self.enterContext(patch.object(reader, "verified_channel_details"))
+        self.scan = self.enterContext(patch.object(reader, "scan"))
+
+    def read(self, **kwargs):
+        return reader.read("demo", "", target=self.link, limit=1,
+                           channel_search=self.profile, **kwargs)
+
+    def test_reject_before_device(self):
+        for opts in ({"thread": True}, {"cursor":"a"*64}, {"allowed":{}}):
+            with self.assertRaises(ValueError):
+                self.read(**opts)
+        self.profile["channel"] = "other"
+        with self.assertRaises(ValueError):
+            self.read()
+        self.open.assert_not_called()
+
+    def test_wrong_link(self):
+        self.verify.return_value = {"channel_link": self.link[:-1]+"9"}
+        with self.assertRaises(ValueError):
+            self.read()
+        self.scan.assert_not_called()
+
+    def test_same_device(self):
+        self.verify.return_value = {"channel_link": self.link}
+        self.assertIs(self.read(), self.scan.return_value)
+        self.open.assert_called_once()
+        self.verify.assert_called_once_with(self.open.return_value, self.profile,
+                                            self.link, from_search=True)
+        self.assertIs(self.scan.call_args.args[0], self.open.return_value)
+        self.assertNotIn("channel_search", self.scan.call_args.kwargs)
+
+    def test_thread_search(self):
+        target = self.link + "/p1700000000000001"
+        opener = dict(author="Me", sha256="a"*64)
+        opts = dict(thread=True, limit=2, channel_search=self.profile, opener=opener,
+                    direction="newer", include_parent=True, target=target)
+        for change in ({"opener":None}, {"opener":{"author":"Me"}},
+                       {"cursor":"a"*64}, {"target":target+"?other=1"},
+                       {"direction":"older"}, {"include_parent":False}):
+            with self.assertRaises(ValueError):
+                reader.read("demo", "", **(opts | change))
+        self.open.assert_not_called()
+        with patch.object(reader, "open_scan_thread") as locate:
+            self.verify.return_value = {"channel_link": self.link+"9"}
+            with self.assertRaises(ValueError):
+                reader.read("demo", "", **opts)
+            locate.assert_not_called()
+            self.scan.assert_not_called()
+            self.verify.return_value = {"channel_link": self.link}
+            reader.read("demo", "", **opts)
+            self.verify.assert_called_with(self.open.return_value, self.profile,
+                                           self.link, from_search=True)
+            locate.assert_called_once_with(self.open.return_value, "demo", target, opener)
+            self.assertEqual(self.scan.call_args.args[6], target)
+
+
+class PinnedRoot(unittest.TestCase):
+    def setUp(self):
+        from hashlib import sha256
+        self.enterContext(patch("time.sleep"))
+        self.ui = Channel()
+        self.ui.size = (780, 838)
+        self.ui.adb = Mock()
+        self.ui.tap = Mock()
+        self.target = "https://demo.slack.com/archives/C12345678/p1700000000123456"
+        self.ui.copy_message_url = Mock(return_value=self.target)
+        self.enterContext(patch.object(reader, "open_device", return_value=self.ui))
+        self.enterContext(patch.object(reader, "open_scan_thread"))
+        self.profile = {"author":"Alex", "sha256":sha256(b"parent").hexdigest()}
+
+    def frame(self, text="parent", author="Alex"):
+        nodes = screen(text, thread=True)
+        root = next(n for n in nodes if n.get("identifier") == "com.Slack:id/message_layout")
+        root["identifier"] = "com.Slack:id/message_details_layout"
+        if author is None:
+            root["children"].pop()
+        else:
+            root["children"][1]["text"] = author
+        return nodes
+
+    def read(self, pages=1):
+        return reader.read("demo", "", thread=True, limit=pages, target=self.target,
+                           direction="newer", include_parent=True, opener=self.profile)
+
+    def test_replaced_before_read(self):
+        for frame in (self.frame("edited"), self.frame(author="Other")):
+            self.ui.view = Mock(return_value=frame)
+            with self.assertRaises(ValueError):
+                self.read()
+        self.ui.copy_message_url.assert_not_called()
+
+    def test_changed_mid_scan(self):
+        self.ui.view = Mock(side_effect=lambda: self.frame("edited" if self.ui.adb.called else "parent"))
+        with self.assertRaises(ValueError):
+            self.read(2)
+
+    def test_same_body_clipped_author(self):
+        self.ui.view = Mock(side_effect=lambda: self.frame(author=None if self.ui.adb.called else "Alex"))
+        self.assertEqual(self.read(2)["parent"]["author"], "Alex")

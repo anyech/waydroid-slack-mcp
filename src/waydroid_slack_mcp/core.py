@@ -133,6 +133,16 @@ def confirmed(done, fingerprint, ui=None, source=None):
     return result
 
 
+def verification_detail(ui):
+    stage = getattr(ui, "verify_stage", None)
+    if type(stage) is str and stage in (
+        "reopen", "parent_lookup", "thread_open", "reply_search", "reply_row",
+        "reply_files", "reply_link", "cleanup", "broadcast_copy",
+    ):
+        return {"verify_stage": stage}
+    return {}
+
+
 def execute(req, grant, root, state, ui):
     def reject(reason):
         return {"status": "not_submitted", "reason": reason}
@@ -197,6 +207,8 @@ def execute(req, grant, root, state, ui):
                 try:
                     profile = grant["profile"]
                     zone_args = {"timezone": profile["schedule_timezone"]} if "schedule_timezone" in profile else {}
+                    if profile.get("schedule_tomorrow") is True:
+                        zone_args["allow_tomorrow"] = True
                     plan(req["post_at"], time.time(), **zone_args)
                 except ValueError:
                     return reject("unsupported_schedule_time")
@@ -243,6 +255,13 @@ def execute(req, grant, root, state, ui):
                 ui.issue = None
             if not check_expiry(grant):
                 return reject("approval_expired_check_draft")
+            if scheduled:
+                # UI preparation can consume the remaining booking window.
+                # No long press has been attempted at this point.
+                try:
+                    plan(req["post_at"], time.time(), **zone_args)
+                except ValueError:
+                    return reject("schedule_window_elapsed_check_draft")
             stamp = time.time_ns() // 1000
             durable(pending, f"{fingerprint}:{stamp}")
             uncertain = True
@@ -279,7 +298,7 @@ def execute(req, grant, root, state, ui):
         return pending_schedule
     if draft:
         return draft_unknown
-    return {"status": "unknown", "reason": "reconcile_before_retry"}
+    return {"status": "unknown", "reason": "reconcile_before_retry"} | verification_detail(ui)
 
 
 def reconcile(req, grant, root, state, ui):
@@ -378,4 +397,4 @@ def reconcile(req, grant, root, state, ui):
     except Exception:  # noqa: BLE001 — never leak message text or invite a resend
         if "fingerprint" not in locals():
             return reject("reconcile_preflight_failed")
-    return unknown
+    return unknown | verification_detail(ui)

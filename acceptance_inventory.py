@@ -73,19 +73,53 @@ async def main():
     read_delta = compare(extended, read_canvas)
     assert read_delta["extra"] == ["slack_read_visible_canvas"]
     assert not read_delta["missing"]
-    assert read_delta["changed"] == ["slack_read_visible_files", "slack_search_messages"]
+    assert read_delta["changed"] == ["slack_read_channel_details", "slack_read_visible_files", "slack_search_messages"]
+    routed = await discover(True, overrides=switches | {"WAYDROID_SLACK_CANVAS_FROM_CHANNEL": "1"})
+    assert compare(read_canvas, routed)["changed"] == ["slack_read_visible_canvas"]
     switches["WAYDROID_SLACK_CANVAS_EDIT"] = "1"
     editable = await discover(True, overrides=switches)
     edit_delta = compare(read_canvas, editable)
     assert edit_delta["extra"] == ["slack_replace_canvas_text"]
     assert not edit_delta["changed"] and not edit_delta["missing"]
+    switches.update(WAYDROID_SLACK_CHANNEL_PREFIX="demo-", WAYDROID_SLACK_PROFILE_NAME="Example",
+                    WAYDROID_SLACK_SUGGESTION_HANDLE="alice")
+    directory = await discover(True, overrides=switches)
+    assert set(directory) - set(editable) == {
+        "slack_read_channel_suggestions", "slack_read_visible_profile", "slack_read_user_suggestion"}
+    assert not set(editable) - set(directory)
+    switches["WAYDROID_SLACK_QUERY_SUGGESTIONS"] = "1"
+    interactive = await discover(True, overrides=switches)
+    assert set(interactive) == set(directory) | {"slack_query_suggestions"}
+    switches["WAYDROID_SLACK_CUSTOM_EMOJI"] = "1"
+    emojis = await discover(True, overrides=switches)
+    assert set(emojis) == set(interactive) | {"slack_list_visible_custom_emoji"}
+    switches["WAYDROID_SLACK_NAVIGATE_CHANNEL"] = "1"
+    navigation = await discover(True, overrides=switches)
+    assert compare(emojis, navigation)["changed"] == ["slack_read_channel_details"]
+    switches["WAYDROID_SLACK_SCAN_FROM_SEARCH"] = "1"
+    nav_scan = await discover(True, overrides=switches)
+    assert compare(navigation, nav_scan)["changed"] == ["slack_scan_channel"]
+    switches["WAYDROID_SLACK_THREAD_OPENER"] = json.dumps({"author":"Alex","sha256":"a"*64})
+    thread_nav = await discover(True, overrides=switches)
+    assert compare(nav_scan, thread_nav)["changed"] == ["slack_scan_thread"]
+    switches.pop("WAYDROID_SLACK_THREAD_OPENER")
+    switches["WAYDROID_SLACK_DETAILS_LINK"] = "https://demo.slack.com/archives/C99999999"
+    mismatch = await discover(True, overrides=switches)
+    assert compare(navigation, mismatch)["changed"] == []
+    switches.pop("WAYDROID_SLACK_DETAILS_LINK")
+    switches["WAYDROID_SLACK_DISCOVER_HOST"] = "demo.slack.com"
+    without_id = await discover(True, overrides=switches)
+    assert compare(emojis, without_id)["changed"] == []
+    switches["WAYDROID_SLACK_NAVIGATE_CHANNEL"] = "discover"
+    discovery = await discover(True, overrides=switches)
+    assert compare(navigation, discovery)["changed"] == []
     switches["WAYDROID_SLACK_SCAN_ALLOWLIST"] = "{}"
     restricted = await discover(True, overrides=switches)
     assert set(restricted) == {"slack_check_health", "slack_scan_channel", "slack_scan_thread"}
     report = {"local_optional_vs_default": delta, "behavior_verified": False,
               "local_tool_counts": {"default":len(default), "optional":len(extended),
                                     "linked_canvas_read":len(read_canvas),
-                                    "linked_canvas_edit":len(editable), "restricted":len(restricted)}}
+                                    "linked_canvas_edit":len(editable), "directory":len(directory), "restricted":len(restricted)}}
     print(json.dumps(report, sort_keys=True))
 
 

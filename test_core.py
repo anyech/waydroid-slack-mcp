@@ -57,6 +57,22 @@ class Fixture(unittest.TestCase):
 
 
 class Cases(Fixture):
+    def test_readback_stage(self):
+        def fail():
+            self.ui.verify_stage = "reply_files"
+            raise ValueError("private text")
+        self.ui.verify = fail
+        result = execute(self.req, self.grant, self.root, self.root, self.ui)
+        self.assertEqual(result, {"status": "unknown", "reason": "reconcile_before_retry",
+                                  "verify_stage": "reply_files"})
+        self.assertEqual(self.call(), "unknown")
+        self.assertEqual(self.ui.calls.count("tap"), 1)
+        self.ui.verify_stage = "private text"
+        self.ui.boom = ValueError("private text")
+        result = reconcile(self.req, self.grant, self.root, self.root, self.ui)
+        self.assertNotIn("private text", str(result))
+        self.assertEqual(self.ui.calls.count("tap"), 1)
+
     def test_one_transaction(self):
         self.assertEqual(self.call(), "confirmed")
         self.assertEqual(self.ui.calls, [("prepare", self.req, self.files), "tap"])

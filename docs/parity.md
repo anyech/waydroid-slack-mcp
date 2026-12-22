@@ -19,10 +19,21 @@ The adapter uses the Android app, not Slack API tokens or server receipts.
 - **Search:** Android channel-scoped date search, zero matches, overlapping
   result pages and two recent post links were exercised. Workspace-wide
   searches remain simulated. Visible results can omit clipped rows.
-- **Directory:** the open channel's details and native link were verified
-  in a private test channel. This is not a channel directory. The real
-  member screen yielded no usable rows; member pagination is simulated.
-  User search, profile lookup and a custom emoji directory remain missing.
+- **Channels:** Android autocomplete matched a configured prefix. Channel
+  details and a native channel link were verified separately. Suggestions
+  do not certify IDs, archived-channel inclusion, membership or enumeration
+  by type and workspace.
+- **People and profiles:** a self handle, partial name and later name token
+  matched in autocomplete. The open self profile exposed the display name,
+  job title and presence. No stable ID, email lookup, complete custom fields
+  or multi-person identity proof. A display name cannot authorize a send.
+- **Channel members:** the header and member count agreed for a private
+  test channel but the member list exposed no usable rows. This does not
+  establish an empty list. Member ID pagination remains simulated.
+- **Custom emoji:** Android exposed image labels, including spaces, not a
+  verified list of shortcodes. Three screens overlapped and a separate
+  process resumed on a matching grid. This checks continuity at a boundary,
+  not workspace-wide completeness. See [operator options](../README.md#visible-custom-emoji-labels-optional).
 - **Reactions and pins:** one actor and two different emoji tabs were
   verified, not complete multi-user coverage. See pin restrictions below.
 - **Other surfaces:** no full Canvas, Lists, To-do or Salesforce parity.
@@ -323,3 +334,58 @@ Following chronological_index returned the two expected native timestamps
 oldest first. Both parent timestamps matched and gap_detected was false.
 No message was created or changed. This static result remains incomplete
 by contract and says nothing about live updates during pagination.
+
+### Peer-authored threads: open delivery verification gap
+
+Operator-reported deployment observation, not a portable release certification:
+in a multi-member private channel, a separately located editable witness and
+peer parent passed thread verification in both cases (2/2). Fresh stdio
+processes submitted multiline replies with one HTML attachment each.
+Independent readback verified both bodies, attachment names, lengths and
+thread placement. Native MCP confirmation was **0/2**: both calls returned
+`unknown` / `reconcile_before_retry`. No native reconciliation result or
+failing stage was reported. Do not infer an attachment failure or resubmit.
+Close this gap only with native evidence for both reply and attachment
+under the correct parent; track initial confirmation separately from recovery.
+
+### Long parent with existing replies and one HTML attachment
+
+A deployment candidate in a single-member channel verified the native
+parent menu across multiple screens. The original attempt stopped before
+submission because the action bar was below the fold. After repair,
+one submission returned confirmed on initial readback (about 86 s).
+The reply text and HTML filename each appeared once. Starting near the
+parent was required: an unrelated short card had no safe margin during
+initial discovery. This does not resolve the peer-authored 0/2 observation.
+
+A follow-up deployment candidate started from the latest page with two
+short posts and located the offscreen parent without manual positioning.
+Thread verification matched the native channel, timestamp and full link.
+Only geometric obstructions before gesture dispatch are skippable; menu
+failures or disjoint layouts stop the scan. No send was performed.
+
+### Later Canvas persistence check
+
+A later native visit to the test channel's existing Canvas tab showed title
+and body placeholders. The editor exposed only a newline after loading.
+A new client verified the current link digest and reported no readable text.
+The earlier 40-character observation establishes only same-session UI
+readback. No retained historical link digest or server version was available
+to distinguish document replacement, sync failure or non-persistence.
+No document was edited or restored during this check.
+
+Two later independent operator CLI processes each captured the same native
+canvas link twice, leaving and reopening the existing channel tab between
+runs. Both returned text_exposed=false. This establishes reproducibility
+of the blank observation, not the identity of a much earlier text sample.
+
+### Pinned channel-to-Canvas negative controls
+
+A fresh stdio client started on the private test channel's Messages screen
+and used from_channel and diagnose_blank with the previously saved link
+fingerprint, not a fingerprint inferred during that call. It returned
+unavailable / canvas_text_not_exposed. A separate client using an incorrect
+digest on the open editor returned unavailable / screen_unverified. Neither
+result contained text. The operator restored Messages and verified an empty
+composer. This checks the navigation and rejection branches, not a successful
+nonblank read or the persistence of earlier content.

@@ -159,3 +159,84 @@ class Operator(unittest.TestCase):
                 device.submit.assert_not_called()
                 device.prepare.assert_not_called()
                 device.ensure_target.assert_not_called()
+
+    def test_witness_before_connect(self):
+        target = "1700000000.000001"
+        for stamp in (None, "broken", target, 123):
+            for extra in ({}, {"thread_ts": target}):
+                a = Channel()
+                a.connect = Mock(side_effect=AssertionError("device touched"))
+                p = dict(channel_id="C12345678", author="Me", anchor_author="Peer",
+                         anchor_ts=target, auto_open=True, witness_ts=stamp)
+                with self.assertRaises(ValueError):
+                    a.bind(dict(channel_id=p["channel_id"], **extra), p)
+                self.assertEqual(a.issue, "witness_ts_required")
+                a.connect.assert_not_called()
+
+    def test_witness_not_visible_cli(self):
+        import io, json, tempfile
+        from pathlib import Path
+        from waydroid_slack_mcp import server
+
+        packet = {"profile": dict(mode="channel", channel_id="C12345678",
+                  auto_open=True, author="Me", anchor_author="Peer",
+                  anchor_ts="1700000000.000001", witness_ts="1700000000.000002")}
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(server, "STATE", Path(tmp)),
+            patch.object(server, "Channel") as factory,
+            patch("sys.argv", ["server.py", "--locate-anchor"]),
+            patch("sys.stdin", io.StringIO(json.dumps(packet))),
+            self.assertRaises(SystemExit) as exit_info,
+        ):
+            a = factory.return_value
+            a.issue = "witness_not_visible"
+            a.resolve_parent.side_effect = ValueError("private text")
+            server.main()
+        self.assertEqual(json.loads(exit_info.exception.code),
+                         {"status": "unavailable", "reason": "witness_not_visible"})
+
+
+class SearchReply(unittest.TestCase):
+    def setUp(self):
+        self.ui = Channel()
+        self.ui.req = dict(channel_id="C12345678", thread_ts="1700000000.000001")
+        self.ui.p = dict(channel_id="C12345678", anchor_ts=self.ui.req["thread_ts"],
+                         host="example.slack.com", channel="demo", author="Me",
+                         anchor_author="Other", auto_open=True, search_workspace="Example")
+        self.ui.view = Mock(return_value=[tc.n("nav_search_text_input")])
+        self.route = self.enterContext(patch("waydroid_slack_mcp.reader.verified_channel_details"))
+        self.route.return_value = {"channel_id": "C12345678"}
+        self.ui.wait_clipboard = Mock()
+
+    def test_pinned_target(self):
+        self.ui.search_reply_channel()
+        self.route.assert_called_once_with(self.ui, {"workspace":"Example", "channel":"demo"},
+                                           "https://example.slack.com/archives/C12345678",
+                                           from_search=True)
+
+    def test_wrong_thread_or_mode(self):
+        for extra in ({"thread_ts":"1700000000.000002"}, {"stage_draft": True},
+                      {"ts":"1700000000.000001"}, {"thread_ts":None}):
+            self.ui.req = dict(channel_id="C12345678", thread_ts="1700000000.000001") | extra
+            with self.assertRaises(ValueError):
+                self.ui.search_reply_channel()
+        self.route.assert_not_called()
+
+    def test_mismatch_before_composition(self):
+        self.route.return_value = {"channel_id": "C99999999"}
+        self.ui.bind = Mock()
+        self.ui.hide_keyboard = self.ui.header = self.ui.empty = Mock()
+        self.ui.foreground = Mock(return_value="com.Slack")
+        self.ui.attest = Mock(side_effect=AssertionError("must not compose"))
+        with self.assertRaises(ValueError):
+            self.ui.prepare(self.ui.req, self.ui.p, {})
+        self.ui.attest.assert_not_called()
+
+    def test_no_approval_no_search(self):
+        from waydroid_slack_mcp import server
+        with patch.object(server, "load_grant", return_value=None):
+            result = server.dispatch(server.SEND, dict(channel_id="C12345678",
+                thread_ts="1700000000.000001", message="sample"))
+        self.assertEqual(result["reason"], "approval_required")
+        self.route.assert_not_called()

@@ -19,6 +19,106 @@ DEFAULT_CLI = "mobilecli"
 CLI = mobilecli(DEFAULT_CLI)
 
 
+def url_body(node):
+    return any(
+        n.get("identifier") == "com.Slack:id/msg_text"
+        and re.search(r"https?://", label(n), re.I)
+        for n in walk([node])
+    )
+
+
+class NoSafeMargin(ValueError):
+    """A geometrically obstructed candidate. No gesture was dispatched."""
+
+
+def margin_required(ok):
+    if not ok:
+        raise NoSafeMargin("message_margin_unavailable")
+
+
+def press_url_margin(device, listing, body):
+    """Display text cannot establish whether a link is present."""
+    device.issue = (
+        "thread_margin_unavailable"
+        if listing.get("identifier") == "com.Slack:id/replies_list"
+        else "message_margin_unavailable"
+    )
+    # A fresh UI dump allocates new objects. Rebind only one identical
+    # body, including its geometry and ref, never a text-only match.
+    row, body = one(
+        (n, c) for n in listing.get("children") or []
+        if n.get("identifier") in ("com.Slack:id/message_layout", "com.Slack:id/message_details_layout")
+        for c in walk([n]) if c == body
+    )
+    parts = list(walk([row]))
+    require(device.visible(listing))
+    box, r, b = listing["rect"], row["rect"], body["rect"]
+    top = max(box["y"], r["y"], b["y"])
+    bottom = min(v["y"] + v["height"] for v in (box, r, b))
+    require(bottom > top)  # A disjoint body is a stale layout, not an obstructed candidate.
+    margin_required(bottom - top >= 16)
+    x, y = (r["x"] + b["x"]) // 2, (top + bottom) // 2
+    bounds = (box, r)
+    if x - r["x"] < 30 and b["height"] > box["height"]:
+        # A clipped full-width text node may leave only the list gutter.
+        edge = max(r["x"] + r["width"], b["x"] + b["width"])
+        margin_required(box["x"] + box["width"] - edge >= 36)
+        x = edge + 12
+        bounds = (box,)
+        parts = list(walk([listing]))
+    elif x - r["x"] < 30:
+        require(row["identifier"] == "com.Slack:id/message_details_layout")
+        clock = control(parts, "message_time")["rect"]
+        edge = clock["y"] + clock["height"]
+        x = b["x"] + b["width"] // 2
+        if 18 <= b["y"] - edge <= 48:
+            y = (edge + b["y"]) // 2
+        else:
+            # Only the explicit gap between the body container and reactions.
+            content = control(parts, "message_details_content")
+            require(any(c is body for c in walk([content])))
+            lower = content["rect"]["y"] + content["rect"]["height"]
+            upper = control(parts, "reactions_layout")["rect"]["y"]
+            require(lower >= b["y"] + b["height"] and 18 <= upper - lower <= 48)
+            y = (lower + upper) // 2
+    # Subtract padded obstacles before dispatch. Intervals are half-open.
+    blocked = []
+    for n in parts[1:]:
+        if n.get("children") and not n.get("clickable"):
+            continue
+        rect = n["rect"]
+        if rect["x"] - 8 <= x <= rect["x"] + rect["width"] + 8:
+            blocked.append((rect["y"] - 8, rect["y"] + rect["height"] + 9))
+    if x < b["x"] and any(lo <= y < hi for lo, hi in blocked):
+        start = max(top, box["y"] + 24, r["y"] + 24)
+        end = min(bottom, *(v["y"] + v["height"] - 23 for v in bounds))
+        # A leading avatar can cover the midpoint. Do not jump over a
+        # floating obstruction that splits the gutter into unrelated areas.
+        for lo, hi in sorted(blocked):
+            if lo > start:
+                end = min(end, lo)
+                break
+            start = max(start, hi)
+        margin_required(start > y and end - start >= 16)
+        y = (start + end) // 2
+    for v in bounds:
+        margin_required(v["x"] + 24 <= x <= v["x"] + v["width"] - 24)
+        margin_required(v["y"] + 24 <= y <= v["y"] + v["height"] - 24)
+    margin_required(not any(lo <= y < hi for lo, hi in blocked))
+    device.unlocked()
+    require(device.foreground() == SLACK)
+    current = control(device.view(), listing["identifier"].split("/")[-1])
+    require(current["rect"] == box)
+    require(current == listing)
+    device.issue = "message_menu_unverified"
+    device.adb("shell", f"input swipe {x} {y} {x} {y} 700")
+    time.sleep(0.7)
+    if device.foreground() != SLACK:
+        device.issue = "message_menu_left_slack"
+        raise ValueError(device.issue)
+    device.issue = None
+
+
 def viewport(device, messages):
     def inside(node):
         box = messages["rect"]
@@ -32,6 +132,8 @@ def viewport(device, messages):
 
 
 def press_for_link(device, listing, body, *, require_margin=False):
+    if url_body(body):
+        return press_url_margin(device, listing, body)
     # A long press in rich text can open the URL sheet instead of the message.
     b = body["rect"]
     if (require_margin or b["height"] >= 200) and viewport(device, listing)(body):
@@ -58,6 +160,10 @@ def press_for_link(device, listing, body, *, require_margin=False):
             return
     require(not require_margin)
     device.tap(body, True)
+
+
+class IncompleteAttachmentRow(ValueError):
+    """An exact reply row has not yet exposed all expected filenames."""
 
 
 class ThreadReply(ValueError):
@@ -657,24 +763,9 @@ class SelfDM(NativeComposer, Android):
         )
 
     def press_message(self, node, nodes, list_id):
-        if self.visible(node):
-            self.tap(node, True)
-            return
-        r = node["rect"]
-        box = control(nodes, list_id)
-        require(self.visible(box))
-        b = box["rect"]
-        require(r["height"] > b["height"])
-        left = max(r["x"], b["x"])
-        top = max(r["y"], b["y"])
-        right = min(r["x"] + r["width"], b["x"] + b["width"])
-        bottom = min(r["y"] + r["height"], b["y"] + b["height"])
-        require(bottom - top >= 64 and right - left >= 64)
-        x, y = (left + right) // 2, (top + bottom) // 2
-        self.unlocked()
-        require(self.foreground() == SLACK)
-        self.adb("shell", f"input swipe {x} {y} {x} {y} 700")
-        time.sleep(0.55)
+        self.issue = "message_margin_unavailable"
+        body = control(walk([node]), "msg_text")
+        press_url_margin(self, control(nodes, list_id), body)
 
     @staticmethod
     def single_member_label(node):
@@ -741,13 +832,10 @@ class SelfDM(NativeComposer, Android):
         return row
 
     def press_parent(self, u, row):
-        snippet = any(n.get("identifier") == "com.Slack:id/snippet_preview_view" for n in walk([row]))
-        node = row if self.visible(row) and not snippet else control(walk([row]), "msg_text")
-        body = control(walk([row]), "msg_text")
-        if getattr(self, "scan_parent_margin", False) or (self.visible(row) and body["rect"]["height"] >= 200):
-            press_for_link(self, control(u, "messages_list"), body, require_margin=True)
-        else:
-            self.press_message(node, u, "messages_list")
+        if getattr(self, "scan_parent_margin", False):
+            body = control(walk([row]), "msg_text")
+            return press_for_link(self, control(u, "messages_list"), body, require_margin=True)
+        self.press_message(control(walk([row]), "msg_text"), u, "messages_list")
 
     def link(self, text, author=None):
         u = self.view()
@@ -760,20 +848,71 @@ class SelfDM(NativeComposer, Android):
         return ts
 
     def thread_link(self, nodes):
+        # Use the native parent action bar, never the body or a guessed gap.
+        self.issue = "thread_menu_unavailable"
         self.parent(nodes)
         parent = control(nodes, "message_details_layout")
-        body = control(walk([parent]), "msg_text")
-        self.press_message(body, nodes, "replies_list")
+        scrolled = False
+        for attempt in range(10):
+            if any(n.get("identifier") == "com.Slack:id/message_details_thread_actions_bar"
+                   for n in walk([parent])):
+                break
+            listing = control(nodes, "replies_list")
+            r, card = listing["rect"], parent["rect"]
+            require(self.visible(listing) and card["y"] + card["height"] >= r["y"] + r["height"])
+            require(attempt < 9)
+            self.empty(nodes)
+            if r["height"] < 200:
+                require(not attempt)
+                self.hide_keyboard()
+            else:
+                x = r["x"] + r["width"] // 2
+                y = r["y"] + r["height"] // 4
+                self.unlocked()
+                require(self.foreground() == SLACK)
+                self.adb("shell", f"input swipe {x} {y + r['height'] // 2} {x} {y} 550")
+                time.sleep(0.6)
+            nodes = self.view()
+            self.empty(nodes)
+            self.parent_complete(nodes)  # Reject any conflicting author, text or channel.
+            parent = control(nodes, "message_details_layout")
+            require(label(control(walk([parent]), "msg_text")) == self.p["anchor"])
+            scrolled = True
+        bar = control(walk([parent]), "message_details_thread_actions_bar")
+        button = control(walk([bar]), "overflow_actions_icon")
+        require(button.get("clickable") and button.get("enabled", True))
+        require(self.visible(bar) and self.visible(button))
+        current = self.view()
+        if scrolled:
+            self.empty(current)
+            self.parent_complete(current)
+        else:
+            self.parent(current)
+        require(control(current, "message_details_layout") == parent)
+        self.tap(button)
         return self.copy_timestamp(self.anchor_author() == self.p["author"])
 
     def copy_timestamp(self, own):
         return self.message_ts(self.copy_message_url(own))
 
     def copy_message_url(self, own):
-        menu = self.view()
+        self.issue = "message_menu_unverified"
+        try:
+            for attempt in range(5):
+                menu = self.view()
+                if any(label(n) == "Copy link to message" for n in menu):
+                    break
+                if attempt < 4:
+                    time.sleep(0.25)
+        except ValueError:
+            if self.foreground() != SLACK:
+                self.issue = "message_menu_left_slack"
+            raise
+        copy = exact(menu, "Copy link to message")
         if own:
             exact(menu, "Edit message")
-        return self.copy_link(exact(menu, "Copy link to message"))
+        self.issue = None
+        return self.copy_link(copy)
 
     def copy_link(self, copy):
         marker = os.urandom(12).hex()
@@ -1212,6 +1351,13 @@ class SelfDM(NativeComposer, Android):
             req["channel_id"] == p["channel_id"]
             and re.fullmatch(self.channel_pattern, req["channel_id"])
         )
+        if (
+            isinstance(self, Channel)
+            and p.get("anchor_author") != p.get("author")
+            and "anchor" not in p
+            and (req.get("thread_ts") or set(req) == {"channel_id"})
+        ):
+            self.check_witness_ts(req.get("thread_ts") or p.get("anchor_ts"))
         running = False
         if p.get("start_session") is True:
             self.issue = "session_start_unavailable"
@@ -1399,6 +1545,8 @@ class SelfDM(NativeComposer, Android):
         if req.get("ts") and "native" in req:
             require(p.get("replace_plain") is True)
         self.bind(req, p)
+        if isinstance(self, Channel) and "search_workspace" in p:
+            self.search_reply_channel()
         if (
             isinstance(self, Channel)
             and p.get("auto_open") is True
@@ -1497,7 +1645,7 @@ class SelfDM(NativeComposer, Android):
                         x.get("identifier")
                         not in ("com.Slack:id/name", "com.Slack:id/msg_text")
                     )
-                if x.get("identifier") != "com.Slack:id/snippet_preview_text":
+                if x.get("identifier") not in ("com.Slack:id/snippet_preview_text", "com.Slack:id/msg_text"):
                     require(
                         not re.search(
                             r"\b(pending|sending|failed|retry)\b",
@@ -1519,7 +1667,20 @@ class SelfDM(NativeComposer, Android):
         finally:
             self.back()
 
-    def verify_snippets(self):
+    def verify_snippets(self, original):
+        if len(self.req["files"]) == 1:
+            # A single inline preview belongs to its own message card.
+            # Split rows still require the original one-reply proof below.
+            self.verify_snippet_name(original, self.req["files"][0])
+            u = self.view()
+            self.thread_context(u)
+            self.empty(u)
+            rows = control(u, "replies_list")["children"]
+            current = one(r for r in rows if r.get("identifier") == "com.Slack:id/message_layout"
+                          and any(n.get("identifier") == "com.Slack:id/msg_text"
+                                  and label(n) == self.req["text"] for n in walk([r])))
+            require(current == original)
+            return current
         for i, name in enumerate(self.req["files"]):
             u = self.view()
             self.parent(u)
@@ -1562,13 +1723,17 @@ class SelfDM(NativeComposer, Android):
                 require(channel_view is not None and not self.req.get("ts"))
                 self.verify_snippet_name(row, one(self.req["files"]))
             elif channel_view is None:
-                row = self.verify_snippets()
+                row = self.verify_snippets(row)
                 require(label(control(walk([row]), "name")) == self.p["author"])
             else:
                 # The thread verified files. The projection must share its permalink.
                 require(self.req.get("reply_broadcast") is True)
         else:
-            require(names == self.req["files"])
+            expected_files = self.req["files"]
+            if (channel_view is None and len(names) < len(expected_files)
+                    and names == expected_files[:len(names)]):
+                raise IncompleteAttachmentRow()
+            require(names == expected_files)
         require(
             not any(
                 re.search(
@@ -1578,7 +1743,7 @@ class SelfDM(NativeComposer, Android):
                 )
                 for x in parts
                 if x.get("identifier")
-                not in ("com.Slack:id/msg_text", "com.Slack:id/file_name")
+                not in ("com.Slack:id/msg_text", "com.Slack:id/file_name", "com.Slack:id/snippet_preview_text")
             )
         )
         return row
@@ -1664,11 +1829,31 @@ class SelfDM(NativeComposer, Android):
             u = self.view()
         return u
 
+    @staticmethod
+    def reply_signature(row):
+        return tuple((n.get("identifier"), label(n), len(n.get("children") or []))
+                     for n in walk([row]))
+
+    def check_reply_card(self, nodes):
+        signature = getattr(self, "_reply_signature", None)
+        if signature is None:
+            return
+        self.thread_context(nodes)
+        self.empty(nodes)
+        listing = control(nodes, "replies_list")
+        row = one(r for r in walk([listing])
+                  if r.get("identifier") == "com.Slack:id/message_layout"
+                  and any(n.get("identifier") == "com.Slack:id/msg_text"
+                          and label(n) == self.req["text"] for n in walk([r])))
+        require(self.reply_signature(row) == signature)
+
     def confirm_reply(self, u):
+        self.verify_stage = "reply_search"
         if getattr(self, "by_timestamp", False):
             u = self.reveal_long_message(u, True)
         # A nonzero reply count may refer only to earlier messages.
         for attempt in range(6):
+            self.verify_stage = "reply_search"
             self.thread_context(u)
             self.empty(u)
             listing = control(u, "replies_list")
@@ -1677,13 +1862,24 @@ class SelfDM(NativeComposer, Android):
                 and label(n) == self.req["text"]
                 for n in walk([listing])
             ):
-                break
+                self.verify_stage = "reply_row"
+                try:
+                    row = self.delivered(walk([listing]))
+                    break
+                except IncompleteAttachmentRow:
+                    self.verify_stage = "reply_files"
             require(attempt < 5)
             time.sleep(0.5)
             u = self.view()
-        row = self.delivered(walk([listing]))
-        self.reply_evidence(control(walk([row]), "msg_text"))
+        self.verify_stage = "reply_link"
+        self._reply_signature = self.reply_signature(row)
+        try:
+            self.reply_evidence(control(walk([row]), "msg_text"))
+        finally:
+            self._reply_signature = None
+        self.verify_stage = "cleanup"
         self.cleanup()
+        self.verify_stage = None
         return True
 
     def reconcile(self, req, p):
@@ -1715,8 +1911,10 @@ class SelfDM(NativeComposer, Android):
         return self.readback()
 
     def verify(self):
+        self.verify_stage = "reopen"
         time.sleep(2)
         self.reopen()
+        self.verify_stage = None
         return self.readback()
 
     def fresh(self, ts):
@@ -1733,11 +1931,15 @@ class SelfDM(NativeComposer, Android):
             }
             return True
         if self.req.get("thread_ts"):
+            self.verify_stage = "parent_lookup"
             self.attest()
+            self.verify_stage = "thread_open"
             self.open_thread(readback=True)
             require(self.confirm_reply(self.view()))
             if self.req.get("reply_broadcast"):
+                self.verify_stage = "broadcast_copy"
                 require(self.channel_reply_url() == self.receipt["permalink"])
+                self.verify_stage = None
                 self.receipt["broadcast_confirmed"] = True
             return True
         else:
@@ -1765,6 +1967,31 @@ class Channel(SelfDM):
     def title(self):
         return self.p["channel"]
 
+    def search_reply_channel(self, *, locate=False):
+        """Opt-in preflight only; never called during reconciliation."""
+        from .reader import verified_channel_details
+
+        self.issue = "invalid_search_profile"
+        p = self.p
+        workspace = p["search_workspace"]
+        require(isinstance(workspace, str) and workspace.strip())
+        require(p.get("auto_open") is True and not p.get("team") and "anchor" not in p)
+        require(self.req["channel_id"] == p["channel_id"])
+        require(re.fullmatch(r"[0-9]{10}\.[0-9]{6}", p.get("anchor_ts", "")))
+        if locate:
+            require(set(self.req) == {"channel_id"})
+        else:
+            require(self.req.get("thread_ts") == p["anchor_ts"])
+            require(not any(self.req.get(k) for k in ("ts", "emoji", "stage_draft", "post_at")))
+        self.issue = "target_not_verified"
+        link = f"https://{p['host']}/archives/{p['channel_id']}"
+        result = verified_channel_details(
+            self, {"workspace": workspace, "channel": p["channel"]}, link,
+            from_search=True)
+        require(result["channel_id"] == p["channel_id"])
+        self.wait_clipboard()
+        self.issue = None
+
     def channel_reply_url(self):
         self.hide_keyboard()
         u = self.view()
@@ -1784,14 +2011,54 @@ class Channel(SelfDM):
         p = self.p
         target = p["anchor_ts"] if history else self.req["thread_ts"]
         require(re.fullmatch(r"[0-9]{10}\.[0-9]{6}", target))
-        require(self.anchor_author() == p["author"])
         require(p.get("anchor_ts", target) == target)
-        if draft_nodes is None:
-            require(p.get("auto_open") is True)
-            pages = self.anchor_pages(not current_only)
+        if self.anchor_author() != p["author"]:
+            require(not current_only and draft_nodes is None and body_digest is None)
+            text = self.resolve_peer(target, history)
         else:
-            require(history and self.req.get("stage_draft") is True)
-            pages = [(draft_nodes, control(draft_nodes, "messages_list"))]
+            if draft_nodes is None:
+                require(p.get("auto_open") is True)
+                pages = self.anchor_pages(not current_only)
+            else:
+                require(history and self.req.get("stage_draft") is True)
+                pages = [(draft_nodes, control(draft_nodes, "messages_list"))]
+            text = self.find_post(pages, target, p["author"], body_digest=body_digest)
+        self.by_timestamp = True
+        self.p = dict(p, anchor=text, anchor_ts=target)
+
+    def check_witness_ts(self, target):
+        witness = self.p.get("witness_ts")
+        if (
+            not isinstance(witness, str)
+            or not re.fullmatch(r"[0-9]{10}\.[0-9]{6}", witness)
+            or witness == target
+        ):
+            self.issue = "witness_ts_required"
+            raise ValueError(self.issue)
+        return witness
+
+    def resolve_peer(self, target, history):
+        p = self.p
+        require(p.get("auto_open") is True)
+        require(self.req.get("thread_ts") == target or (history and set(self.req) == {"channel_id"}))
+        require(not any(self.req.get(k) for k in ("ts", "emoji", "stage_draft")))
+        require(p["author"] and self.anchor_author())
+        witness = self.check_witness_ts(target)
+        # First pass starts at the current/latest page. On re-entry we may
+        # already be at the parent, with the witness further down the list.
+        older = witness < target
+        hint = p.get("anchor") if not older and getattr(self, "by_timestamp", False) else None
+        pages = self.anchor_pages(True, newer_from=hint)
+        self.find_post(pages, witness, p["author"], expected=p.get("witness"),
+                       missing="witness_not_visible")
+        self.wait_clipboard()
+        pages = self.anchor_pages(True, newer=older, jump=False)
+        return self.find_post(pages, target, self.anchor_author(), expected=p.get("anchor"))
+
+    def find_post(self, pages, target, author, *, expected=None, body_digest=None,
+                  missing="parent_not_visible"):
+        peer = author != self.p["author"]
+        obstructed = False
         for u, listing in pages:
             if body_digest is not None:
                 require(self.solo_channel(u))
@@ -1804,11 +2071,11 @@ class Channel(SelfDM):
                 if names:
                     if (
                         len(names) != 1
-                        or label(names[0]) != p["author"]
+                        or label(names[0]) != author
                         or not self.visible(names[0])
                     ):
                         continue
-                elif not self.solo_channel(u):
+                elif peer or not self.solo_channel(u):
                     continue
                 texts = [
                     x for x in parts if x.get("identifier") == "com.Slack:id/msg_text"
@@ -1823,17 +2090,21 @@ class Channel(SelfDM):
                 ):
                     candidates.append(label(texts[0]))
             for text in reversed(candidates):
+                if expected and text != expected:
+                    continue
                 if body_digest is not None and sha(text.encode()) != body_digest:
                     continue
                 try:
-                    stamp = self.link(text)
+                    stamp = self.link(text, author) if peer else self.link(text)
+                except NoSafeMargin:
+                    obstructed = True
+                    self.issue = None
+                    continue
                 except ThreadReply:
                     continue
                 if stamp == target:
-                    self.by_timestamp = True
-                    self.p = dict(p, anchor=text, anchor_ts=target)
-                    return
-        self.issue = "parent_not_visible"
+                    return text
+        self.issue = "message_margin_unavailable" if obstructed else missing
         raise ValueError(self.issue)
 
     def seek_parent(self):
@@ -1849,7 +2120,7 @@ class Channel(SelfDM):
         self.issue = "parent_not_visible"
         raise ValueError(self.issue)
 
-    def anchor_pages(self, history):
+    def anchor_pages(self, history, *, newer=False, jump=True, newer_from=None):
         seen = set()
         for step in range(9):
             u = self.view()
@@ -1877,7 +2148,11 @@ class Channel(SelfDM):
             yield u, listing
             if not history or step == 8 or not snapshot:
                 return
-            if not step and jumps:
+            # Reopening may restore either the parent or the latest page.
+            # Text guides the swipe only; both permalinks remain mandatory.
+            if not step and newer_from and not jumps:
+                newer = any(label(n) == newer_from and self.visible(n) for n in texts)
+            if not step and jumps and jump and not newer:
                 self.tap(one(jumps))
                 continue
             require(self.visible(listing))
@@ -1888,6 +2163,8 @@ class Channel(SelfDM):
             x = r["x"] + r["width"] // 2
             y = r["y"] + r["height"] // 5
             end = y + r["height"] * 3 // 5
+            if newer:
+                y, end = end, y
             self.unlocked()
             require(self.foreground() == SLACK)
             self.adb("shell", f"input swipe {x} {y} {x} {end} 420")

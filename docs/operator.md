@@ -89,7 +89,7 @@ For an authorized Waydroid device not yet connected, run adb connect with the ve
 
 The sample's null button IDs mean **no identifier**, not a wildcard. The English label, enabled state and unique match must also agree. Use a verified profile matching your Android UI or stop. Use a new message distinct from visible labels. Only edit an unedited top-level post without attachments; a displayed anchor ending in " (edited)" is ambiguous and rejected. For the [reply and edit examples](../AGENTS.md#illustrations-not-permission), bind anchor_ts to thread_ts or ts respectively and compute a new digest for that envelope.
 
-**Channel mode can send real messages.** This package is tested with simulated screens. Do not use it as a sandbox. It needs mode channel, a C or G channel ID, channel (name without #), anchor_author and the other profile fields above. If the anchor is someone else's, only replies are supported and witness plus witness_ts must identify a visible post of your own. Never test in a shared channel without explicit authorization.
+**Channel mode can send real messages.** This package is tested with simulated screens. Do not use it as a sandbox. It needs mode channel, a C or G channel ID, channel (name without #), anchor_author and the other profile fields above. If the anchor is someone else's, only replies are supported. With explicit anchor text, provide witness and witness_ts on the same screen. For bounded two-pass discovery, omit anchor and witness, set auto_open=true, author (self), anchor_author (peer), anchor_ts (parent), and witness_ts (your editable channel post). Each pass checks at most nine screens. Pre-open the channel if team is unknown, or use the opt-in search route below. Use --locate-anchor with top-level verify_thread=true before replying with the matching thread_ts. Deployment feedback verified split-screen peer location twice. The portable build has simulated coverage; first-pass attachment delivery confirmation remains unverified. Never test in a shared channel without explicit authorization.
 
 An optional grant expires_at is a Unix timestamp in whole seconds. Expiry blocks new submissions, not recovery. Protect .receipt files: they can contain private message permalinks.
 
@@ -164,3 +164,40 @@ extension is checked, not the file format. Reference the same filename in
 the request and use --preview before approval. Keep the file for recovery
 until the operation is resolved. Staging does not contact Slack or Android,
 authorize a message, generate a Slack file ID, or upload a private file.
+
+For peer timestamp lookup, `witness_ts_required` means the editable witness timestamp is missing, malformed or equals the parent timestamp. `witness_not_visible` means the bounded scan did not verify that post, not that it does not exist.
+
+### Long-lived clients
+
+Compare MCP initialize serverInfo.version with slack_check_health source_version.
+These fingerprint the runtime source files at startup, not Git or device state.
+After an in-place update, restart_client_required reports the new disk_version
+without accessing Android. Let active calls settle, reconnect with a fresh
+stdio process and compare its handshake. source_unavailable means the source
+could not be read. Missing fields on older releases do not establish freshness.
+This diagnostic does not block or retry writes. Reconcile unresolved submissions;
+never repeat them on reconnect.
+
+For an unresolved reply, retain the optional `verify_stage` from the first
+response. It identifies the last check (for example `parent_lookup`,
+`reply_search`, `reply_files`, `reply_row`, or `reply_link`), not the root cause.
+Do not resend. Use the original request and grant for reconciliation.
+A single inline preview can be checked in a busy thread using its own card
+and file menu. Split-card previews still require unambiguous attribution
+to one reply. This change has offline coverage, not a field diagnosis.
+
+### Search preflight for replies without a team ID
+
+Only for a calibrated channel reply or --locate-anchor. In the trusted
+profile set search_workspace to the exact workspace display name, set
+auto_open=true, omit team and anchor, and pin host, channel, channel_id,
+anchor_author, author and anchor_ts. For peer parents keep witness_ts.
+The request thread_ts must equal anchor_ts. Start in empty focused Slack
+autocomplete or its exact retained channel query. Do not pass this setting
+in tool arguments. It opens a unique exact candidate, verifies the fixed
+native channel URL and workspace and returns to Messages before locating
+the parent. Opening a candidate can mark it read before verification;
+navigation also replaces the clipboard. This is not a fallback from a
+failed deep link. Reconciliation never runs this search. A live solo-channel
+--locate-anchor with verify_thread=true matched an offscreen parent without
+a team ID. No live submission was part of this check.

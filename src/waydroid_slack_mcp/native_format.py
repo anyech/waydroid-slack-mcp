@@ -396,6 +396,11 @@ class NativeComposer:
         self.receipt = {"message_ts": stamp[:10] + "." + stamp[10:], "permalink": url}
 
     def reply_evidence(self, row):
-        self.press_message(row, self.view(), "replies_list")
-        self.verify_reply_url(self.copy_message_url(True))
-        self.thread_context(self.view())
+        before = self.view()
+        self.check_reply_card(before)
+        self.press_message(row, before, "replies_list")
+        url = self.copy_message_url(True)
+        after = self.view()
+        self.thread_context(after)
+        self.check_reply_card(after)
+        self.verify_reply_url(url)

@@ -41,7 +41,23 @@ PROFILE = {
 }
 
 
+PEER = dict(PROFILE, anchor_author="Peer", witness_ts="1700000000.000002")
+del PEER["anchor"]
+
+
 class Screen(Channel):
+    attached = False
+
+    def wait_clipboard(self):
+        pass
+
+    def attach(self, name, data):
+        assert name == "report.html" and data == b"<p>sample</p>"
+        self.attached = True
+
+    def chips(self, nodes):
+        return ["report.html"] if self.attached and not self.sent else []
+
     def bind(self, req, p):
         self.req, self.p = req, p
         self.size = (780, 838)
@@ -65,6 +81,7 @@ class Screen(Channel):
                                 children=[
                                     n("msg_text", self.req["text"]),
                                     n("name", "Me"),
+                                    *([n("file_name", "report.html")] if self.attached else []),
                                 ],
                             )
                         ],
@@ -74,7 +91,7 @@ class Screen(Channel):
                 root += [
                     n(
                         "message_details_layout",
-                        children=[n("name", "Me"), n("msg_text", "original")],
+                        children=[n("name", self.p["anchor_author"]), n("msg_text", "original")],
                     ),
                     n("broadcast_checkbox", self.broadcast_label()),
                     dict(
@@ -91,7 +108,7 @@ class Screen(Channel):
                     n(
                         "message_layout",
                         children=[
-                            n("name", "Me"),
+                            n("name", self.p["anchor_author"] if self.pane == "older" else "Me"),
                             n(
                                 "msg_text",
                                 "original" if self.pane == "older" else "other",
@@ -123,6 +140,11 @@ class Screen(Channel):
         return self.req["thread_ts"]
 
     def link(self, text, author=None):
+        if self.p["anchor_author"] == "Peer":
+            if self.pane == "latest":
+                assert text == "other" and author is None
+                return self.message_ts("https://test.slack.com/archives/C12345678/p1700000000000002")
+            assert author == "Peer"
         assert self.pane == "older" and text == "original"
         return self.message_ts(
             "https://test.slack.com/archives/C12345678/p1700000000000001"
@@ -192,12 +214,18 @@ class Screen(Channel):
         )
 
 
-async def run(root):
-    req = server.normalize(server.SEND, BODY)
+async def run(root, peer=False):
+    body = dict(BODY)
+    files = {}
+    if peer:
+        files = {"report.html": b"<p>sample</p>"}
+        body["files"] = list(files)
+        (root / "report.html").write_bytes(files["report.html"])
+    req = server.normalize(server.SEND, body)
     assert len(req["text"]) == 624, len(req["text"])
     grant = root / "grant"
     grant.write_text(
-        json.dumps({"id": "history", "digest": digest(req, {}), "profile": PROFILE})
+        json.dumps({"id": "history", "digest": digest(req, files), "profile": PEER if peer else PROFILE})
     )
     grant.chmod(0o600)
     params = StdioServerParameters(
@@ -208,7 +236,7 @@ async def run(root):
     for replay in (False, True):
         async with stdio_client(params) as (r, w), ClientSession(r, w) as client:
             await client.initialize()
-            result = (await client.call_tool(server.SEND, BODY)).structuredContent
+            result = (await client.call_tool(server.SEND, body)).structuredContent
             assert result["status"] == "confirmed", result
             assert result.get("replayed", False) == replay
     assert (root / "taps").read_text() == "1"
@@ -224,5 +252,6 @@ if __name__ == "__main__":
         with patch("time.sleep", return_value=None):
             asyncio.run(server.serve())
     else:
-        with tempfile.TemporaryDirectory() as folder:
-            asyncio.run(run(Path(folder)))
+        for peer in (False, True):
+            with tempfile.TemporaryDirectory() as folder:
+                asyncio.run(run(Path(folder), peer))

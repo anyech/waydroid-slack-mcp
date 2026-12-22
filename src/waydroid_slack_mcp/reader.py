@@ -8,7 +8,7 @@ import time
 from .android import press_for_link, viewport, SLACK, Channel, chrome, control, label, one, require, walk
 
 
-def canvas_snapshot(device):
+def canvas_snapshot(device, *, allow_blank=False):
     nodes = [n for n in device.view() if device.visible(n)]
     header = tuple(label(n) for n in nodes if n.get("type") == "android.widget.TextView"
                    and n["rect"]["y"] < 95 and label(n).strip())
@@ -17,7 +17,8 @@ def canvas_snapshot(device):
     field = one(n for n in walk([web]) if n.get("type") == "android.widget.EditText"
                 and device.visible(n))
     more = one(n for n in nodes if n.get("clickable") and label(n) == "Open more actions")
-    require(field.get("text"))
+    require(isinstance(field.get("text"), str))
+    require(allow_blank or re.search(r"[^\s\u200b\ufffc]", field["text"]))
     return more, (header, field["text"]), field
 
 class CanvasEditor:
@@ -59,11 +60,7 @@ class CanvasEditor:
         return visible_canvas(device, pin, host=host)["text"] == req["text"]
 
 
-def visible_canvas(device, pin, *, host=None):
-    """Verify the already-open canvas without navigating or editing."""
-    require(re.fullmatch(r"[0-9a-f]{64}", pin))
-
-    more, before, _ = canvas_snapshot(device)
+def copy_canvas_digest(device, more, host):
     device.tap(more)
     time.sleep(0.7)
     menu = [n for n in device.view() if device.visible(n)]
@@ -72,7 +69,7 @@ def visible_canvas(device, pin, *, host=None):
     link = ""
     try:
         link = device.copy_link(copy)
-        require(hashlib.sha256(link.encode()).hexdigest() == pin)
+        digest = hashlib.sha256(link.encode()).hexdigest()
         if host is not None:
             require(link.startswith("https://" + host + "/docs/"))
     finally:
@@ -82,11 +79,42 @@ def visible_canvas(device, pin, *, host=None):
             device.cli("io", "clipboard", "set", " ")
             require(not device.cli("io", "clipboard", "get")["text"].strip())
     device.wait_clipboard()
-    require(canvas_snapshot(device)[1] == before)
+    return digest
+
+
+def canvas_fingerprint(device, host):
+    """Observe the open editor, never configure or authorize it."""
+    CanvasEditor.host({"host": host})
+    more, before, _ = canvas_snapshot(device, allow_blank=True)
+    first = copy_canvas_digest(device, more, host)
+    more, middle, _ = canvas_snapshot(device, allow_blank=True)
+    require(before == middle)
+    require(copy_canvas_digest(device, more, host) == first)
+    require(canvas_snapshot(device, allow_blank=True)[1] == before)
+    return dict(status="observed", link_sha256=first,
+                text_exposed=bool(re.search(r"[^\s\u200b\ufffc]", before[1])))
+
+
+def visible_canvas(device, pin, *, host=None, wait=False, diagnose_blank=False):
+    """Verify the already-open canvas without navigating or editing."""
+    require(re.fullmatch(r"[0-9a-f]{64}", pin))
+
+    for attempt in range(6):
+        try:
+            more, before, _ = canvas_snapshot(device, allow_blank=diagnose_blank and (not wait or attempt == 5))
+            break
+        except ValueError:
+            if not wait or attempt == 5:
+                raise
+            time.sleep(0.5)
+    require(copy_canvas_digest(device, more, host) == pin)
+    require(canvas_snapshot(device, allow_blank=diagnose_blank)[1] == before)
+    if diagnose_blank and not re.search(r"[^\s\u200b\ufffc]", before[1]):
+        return {"status": "unavailable", "reason": "canvas_text_not_exposed"}
     return dict(status="ok", scope="visible_canvas", text=before[1], complete=False, untrusted=True)
 
 
-def canvas_tab_state(device, nodes):
+def canvas_tab(device, nodes):
     """Observe only. An Add canvas label is never permission to tap."""
     entries = []
     for row in nodes:
@@ -105,14 +133,74 @@ def canvas_tab_state(device, nodes):
         name = label(fields[0]).strip()
         if not name or label(group) != "Canvas. " + name:
             return None
-        entries.append("add_label" if name == "Add canvas" else "present")
+        entries.append(("add_label" if name.casefold() == "add canvas" else "present", row))
     return entries[0] if len(entries) == 1 else None
 
 
-def verified_channel_details(device, profile, link):
-    """Navigate from the channel sheet, checking the native channel link first."""
-    match = re.fullmatch(r"https://[a-z0-9-]+(?:\.enterprise)?\.slack\.com/archives/([CG][A-Z0-9]{7,})", link)
-    require(match)
+def canvas_tab_state(device, nodes):
+    entry = canvas_tab(device, nodes)
+    return entry[0] if entry else None
+
+
+def channel_canvas(device, pin, profile, link, *, diagnose_blank=False):
+    """Navigate only to an existing canvas; never use the creation control."""
+    require(re.fullmatch("[a-f0-9]{64}", pin))
+    require(isinstance(profile, dict) and set(profile) == {"channel", "workspace"})
+    require(all(isinstance(v, str) and v.strip() for v in profile.values()))
+    details = verified_channel_details(device, profile, link, from_channel=True)
+    require(details["channel_link"] == link and details["canvas_tab_state"] == "present")
+    open_details_panel(device, profile["channel"])
+
+    def existing():
+        nodes = device.view()
+        for title in ("#" + profile["channel"], "Messages", "Members", "Settings & details"):
+            one(n for n in nodes if device.visible(n) and chrome(n) == title)
+        entry = canvas_tab(device, nodes)
+        require(entry and entry[0] == "present")
+        return entry[1]
+
+    row = existing()
+    require(existing() == row)
+    device.tap(row)
+    options = {"diagnose_blank": True} if diagnose_blank else {}
+    return visible_canvas(device, pin, host=link.split("/")[2], wait=True, **options)
+
+
+def details_channel_bar(device, nodes, title):
+    listing = channel_list(device, title, nodes=nodes)
+    device.empty(nodes)
+    require(device.visible(listing) and not any(n.get("identifier") in {
+        "com.Slack:id/replies_list", "com.Slack:id/message_details_toolbar"} for n in nodes))
+    bar = (control(nodes, "toolbar_compose")
+           if any(n.get("identifier") == "com.Slack:id/toolbar_compose" for n in nodes)
+           else device.private_toolbar(nodes))
+    require(bar.get("clickable") and bar.get("enabled", True))
+    require(bar["rect"]["y"] + bar["rect"]["height"] <= listing["rect"]["y"])
+    return bar
+
+
+def open_details_panel(device, title):
+    device.tap(details_channel_bar(device, device.view(), title))
+
+
+def restore_details_channel(device, title):
+    device.back()
+    nodes = device.view()
+    if not any(n.get("identifier") == "com.Slack:id/messages_list" for n in nodes):
+        for text in ("#" + title, "Members", "Settings & details", "Open more actions"):
+            one(n for n in nodes if device.visible(n) and chrome(n) == text)
+        device.tap(one(n for n in nodes if device.visible(n) and label(n) == "Messages"))
+        nodes = device.view()
+    details_channel_bar(device, nodes, title)
+
+
+def verified_channel_details(device, profile, link, *, discover_host=None, from_channel=False, from_search=False):
+    """Verify a pinned link or independently observe it twice on a pinned host."""
+    pattern = r"https://([a-z0-9-]+(?:\.enterprise)?\.slack\.com)/archives/([CG][A-Z0-9]{7,})"
+    if discover_host is not None:
+        require(link is None and re.fullmatch(r"[a-z0-9-]+(?:\.enterprise)?\.slack\.com", discover_host))
+    else:
+        require(link and re.fullmatch(pattern, link))
 
     def item(nodes, text):
         return one(n for n in nodes if device.visible(n) and chrome(n) == text)
@@ -140,21 +228,342 @@ def verified_channel_details(device, profile, link):
         title = f"{count} member" + ("s" if count != 1 else "")
         return count if values.get("#" + profile["channel"]) == [title] else None
 
+    if from_search:
+        require(not from_channel)
+        navigate_channel(device, profile["channel"])
+        from_channel = True
+        for attempt in range(6):
+            if any(n.get("identifier") == "com.Slack:id/messages_list" for n in device.view()):
+                break
+            require(attempt < 5)
+            time.sleep(0.35)
+    if from_channel:
+        open_details_panel(device, profile["channel"])
     before = sheet()
     count = member_count(before)
     canvas = canvas_tab_state(device, before)
-    device.tap(item(before, "Open more actions"))
-    menu = device.view()
-    item(menu, "Channel details")
-    require(device.copy_link(item(menu, "Copy channel link")) == link)
-    after = sheet()
-    if canvas_tab_state(device, after) != canvas:
-        canvas = None
-    if member_count(after) != count:
-        count = None
+    after = before
+    for _ in range(2 if discover_host else 1):
+        device.tap(item(after, "Open more actions"))
+        menu = device.view()
+        item(menu, "Channel details")
+        observed = device.copy_link(item(menu, "Copy channel link"))
+        match = re.fullmatch(pattern, observed)
+        require(match and (not discover_host or match[1] == discover_host))
+        if link is None:
+            link = observed
+        require(observed == link)
+        after = sheet()
+        if canvas_tab_state(device, after) != canvas:
+            canvas = None
+        if member_count(after) != count:
+            count = None
     device.tap(item(after, "Settings & details"))
-    return channel_details(device, profile) | {"channel_id": match[1], "channel_link": link,
+    result = channel_details(device, profile)
+    if from_channel:
+        restore_details_channel(device, profile["channel"])
+    return result | {"channel_id": match[2], "channel_link": link,
                                                 "displayed_member_count": count, "canvas_tab_state": canvas}
+
+
+def query_suggestions(device, query, kind):
+    """Only type a configured token into a verified empty autocomplete field."""
+    pattern, read = {"user": (r"[a-zA-Z0-9_.-]{1,80}", user_suggestion),
+                     "name": (r"(?!OR\Z)[^\W\d_]{1,80}", name_suggestions),
+                     "people": (r"[a-zA-Z0-9_.-]{1,80}", people_suggestions),
+                     "channel": (r"[a-z0-9_-]{1,80}", channel_suggestions)}[kind]
+    require(re.fullmatch(pattern, query))
+
+    def check(expected):
+        autocomplete_field(device, device.view(), expected)
+
+    check("")
+    try:
+        device.fill(query)
+        for attempt in range(6):
+            check(query)
+            try:
+                return read(device, query)
+            except ValueError:
+                if attempt == 5:
+                    raise
+                time.sleep(0.3)
+    finally:
+        check(query)
+        device.fill("")
+        check("")
+
+
+def autocomplete_field(device, nodes, query, *, retained=False):
+    field = scoped_field(device, nodes, query)
+    focused = [n for n in nodes if n.get("focused") is True]
+    require((retained and not focused) or one(focused) is field)
+    require(not any(n.get("identifier") == "com.Slack:id/nav_search_tab_layout" for n in nodes))
+
+
+def autocomplete_list(device, query, *, retained=False):
+    nodes = device.view()
+    autocomplete_field(device, nodes, query, retained=retained)
+    listing = control(nodes, "recyclerview")
+    require(device.visible(listing))
+    return listing
+
+
+def channel_candidates(device, prefix, *, retained=False):
+    """Visible channel suggestions; preserve namesakes without inferring IDs."""
+    require(re.fullmatch(r"[a-z0-9_-]{1,80}", prefix))
+    listing = autocomplete_list(device, prefix, retained=retained)
+    inside = viewport(device, listing)
+    for row in listing.get("children") or []:
+        if not (inside(row) and row.get("type") == "android.view.ViewGroup"
+                and row.get("clickable") is True and row.get("enabled", True)):
+            continue
+        parts = list(walk([row]))
+        if not any(n.get("identifier") == "com.Slack:id/channel_icon" for n in parts):
+            continue
+        icon = control(parts, "channel_icon")
+        title = control(parts, "channel_name")
+        name = chrome(title)
+        if inside(icon) and inside(title) and name.startswith(prefix):
+            yield name, row
+
+
+def navigate_channel(device, title):
+    require(re.fullmatch(r"[a-z0-9_-]{1,80}", title))
+    nodes = device.view()
+    retained = control(nodes, "nav_search_text_input").get("text") == title
+    autocomplete_field(device, nodes, title if retained else "", retained=retained)
+    if not retained:
+        device.fill(title)
+
+    def matches():
+        return [row for name, row in channel_candidates(device, title, retained=retained)
+                if name == title]
+
+    try:
+        for attempt in range(6):
+            rows = matches()
+            if rows:
+                break
+            require(attempt < 5)
+            time.sleep(0.3)
+        row = one(rows)
+        time.sleep(0.3)
+        require(one(matches()) == row)
+        box = row["rect"]
+        x, y = box["x"] + box["width"] // 2, box["y"] + box["height"] // 2
+        for child in walk(row["children"]):
+            if child.get("clickable"):
+                r = child["rect"]
+                require(not (r["x"] <= x < r["x"] + r["width"] and
+                             r["y"] <= y < r["y"] + r["height"]))
+    except ValueError:
+        if not retained:
+            autocomplete_field(device, device.view(), title)
+            device.fill("")
+        raise
+    device.tap(row)
+
+
+def channel_suggestions(device, prefix):
+    names = [name for name, _ in channel_candidates(device, prefix)]
+    require(names)
+    return dict(status="ok", scope="visible_channel_suggestions", complete=False,
+                untrusted=True, names=names)
+
+
+def visible_people(device, query, *, partial=False):
+    listing = autocomplete_list(device, query)
+    inside = viewport(device, listing)
+    for row in listing.get("children") or []:
+        if row.get("identifier") != "com.Slack:id/sk_list_user_view" or not inside(row):
+            continue
+        parts = list(walk([row]))
+        if partial and not any(label(n) for n in parts):
+            continue
+        primary = control(parts, "text_primary")
+        require(inside(primary) and label(primary).strip())
+        details = [n for n in parts if n.get("identifier") == "com.Slack:id/text_secondary"]
+        secondary = one(details) if details else None
+        require(partial or (secondary and inside(secondary)))
+        handle = None
+        if secondary and inside(secondary):
+            match = re.fullmatch(r"∙ @([a-zA-Z0-9_.-]{1,80})", label(secondary))
+            if match:
+                handle = match[1]
+        yield label(primary), handle
+
+
+def name_suggestions(device, prefix):
+    return people_suggestions(device, prefix, name_only=True)
+
+
+def people_suggestions(device, prefix, *, name_only=False):
+    """Keep namesakes, but never return arbitrary subtitle or contact fields."""
+    token = prefix.casefold()
+    people = []
+    for name, handle in visible_people(device, prefix, partial=True):
+        if name_only:
+            matched = any(part.casefold().startswith(token) for part in name.split())
+        else:
+            matched = name.casefold().startswith(token) or (handle and handle.casefold().startswith(token))
+        if matched:
+            people.append(dict(display_name=name, handle=handle, user_id=None))
+    require(people)
+    scope = "visible_name_prefix" if name_only else "visible_people_prefix"
+    return dict(status="ok", scope=scope, complete=False, untrusted=True, people=people)
+
+
+def user_suggestion(device, handle):
+    """Exact handle from an already open autocomplete, never a stable ID."""
+    require(re.fullmatch(r"[a-zA-Z0-9_.-]{1,80}", handle))
+    matches = [name for name, account in visible_people(device, handle) if account == handle]
+    return dict(status="ok", scope="visible_user_suggestion", complete=False,
+                untrusted=True, display_name=one(matches), handle=handle, user_id=None)
+
+
+def custom_emoji_panel(device, *, continuation=False):
+    """Read only fully visible image labels in the already-open Custom picker."""
+    nodes = device.view()
+    panel = one(n for n in nodes if n.get("type") == "android.view.View"
+                and any(label(c) == "Custom" and c.get("type") == "android.view.View"
+                        for c in n.get("children") or []))
+    require(device.visible(panel))
+    inside = viewport(device, panel)
+    parts = panel["children"]
+
+    def unique(kind, text):
+        node = one(n for n in parts if n.get("type") == kind and label(n) == text)
+        require(inside(node) and not node.get("clickable"))
+        return node["rect"]["y"]
+
+    field = one(n for n in parts if n.get("type") == "android.widget.EditText")
+    require(inside(field) and not label(field) and not field.get("focused"))
+    category = unique("android.view.View", "Custom")
+    require(unique("android.widget.TextView", "Emoji") < field["rect"]["y"] < category)
+    header = category
+    if not continuation or any(label(n) == "Custom" and n.get("type") == "android.widget.TextView"
+                               for n in parts):
+        header = unique("android.widget.TextView", "Custom")
+        require(header > category)
+    bottom = panel["rect"]["y"] + panel["rect"]["height"]
+    labels = []
+    for node in parts:
+        if not inside(node) or node["rect"]["y"] <= header:
+            continue
+        if node.get("type") == "android.widget.TextView" and not node.get("clickable"):
+            break
+        r = node["rect"]
+        if continuation and r["height"] < r["width"]:
+            continue
+        if (node.get("type") == "android.widget.ImageView" and node.get("clickable")
+                and node.get("enabled", True) and r["y"] + r["height"] < bottom
+                and label(node).strip()):
+            labels.append(label(node))
+    require(labels)
+    return panel, labels
+
+
+def emoji_swipe(device, panel):
+    require(panel["rect"]["height"] >= device.size[1] * 0.85)
+    cells = [n["rect"] for n in panel["children"]
+             if n.get("type") == "android.widget.ImageView" and n.get("clickable")
+             and n["rect"]["height"] == n["rect"]["width"]]
+    ys = sorted({r["y"] for r in cells})
+    require(len(ys) >= 4)
+    first = sorted((r["x"], r["width"]) for r in cells if r["y"] == ys[0])
+    low, high = ys[1], ys[-2]
+    lanes = [(x + w + right) // 2 for (x, w), (right, _) in zip(first, first[1:])
+             if right - x - w >= 16]
+    for n in panel["children"]:
+        r = n["rect"]
+        if n.get("clickable") and r["y"] <= high and r["y"] + r["height"] >= low:
+            lanes = [x for x in lanes if not r["x"] - 6 <= x <= r["x"] + r["width"] + 6]
+    require(lanes and high - low >= 60)
+    x = min(lanes, key=lambda v: abs(v - device.size[0] // 2))
+    require(panel["rect"]["x"] < x < panel["rect"]["x"] + panel["rect"]["width"])
+    require(0 < low < high < device.size[1])
+    device.adb("shell", f"input swipe {x} {high} {x} {high - (high-low)*2//3} 620")
+
+
+def emoji_checkpoint(panel, labels):
+    geometry = [node["rect"] for node in panel["children"]
+                if node.get("type") == "android.widget.ImageView"]
+    return page_checkpoint(("custom_emoji", panel["rect"], geometry), labels)
+
+
+def visible_custom_emoji(device, *, expand=False, pages=None, cursor=None):
+    resume = cursor is not None
+    require(not resume or (pages is not None and not expand))
+    panel, labels = custom_emoji_panel(device, continuation=resume)
+    if resume and cursor != emoji_checkpoint(panel, labels):
+        raise StaleCursor()
+    height = device.size[1]
+    if expand and panel["rect"]["height"] < height * 0.85:
+        require(panel["rect"]["height"] <= height * 0.65)
+        handle = one(n for n in panel["children"] if n.get("clickable")
+                     and n.get("enabled", True) and device.visible(n)
+                     and n.get("type") == "android.view.View"
+                     and any(label(c) == "Drag handle" for c in n.get("children") or []))
+        require(handle["rect"]["y"] <= panel["rect"]["y"])
+        device.tap(handle)
+        for attempt in range(4):
+            expanded, current = custom_emoji_panel(device)
+            if expanded["rect"]["height"] >= height * 0.85:
+                require(current[:len(labels)] == labels)
+                labels = current
+                break
+            require(attempt < 3)
+            time.sleep(0.25)
+    if pages is not None:
+        require(1 <= pages <= 8)
+        results, overlaps = ([] if resume else [labels]), []
+        stop = "limit"
+        for index in range(0 if resume else 1, pages):
+            fresh, same = custom_emoji_panel(device, continuation=resume or index > 1)
+            require(fresh == panel and same == labels)
+            emoji_swipe(device, panel)
+            time.sleep(0.8)
+            panel, current = custom_emoji_panel(device, continuation=True)
+            if current == labels:
+                stop = "repeated_view"
+                break
+            common = [i for i in range(2, min(len(labels), len(current)) + 1)
+                      if labels[-i:] == current[:i]]
+            overlaps.append(one(common))
+            results.append(current)
+            labels = current
+        return dict(status="ok", scope="custom_emoji_pages", complete=False,
+                    untrusted=True, pages=results, overlap=overlaps, stop=stop,
+                    next_cursor=emoji_checkpoint(panel, labels) if stop == "limit" else None)
+    return dict(status="ok", scope="visible_custom_emoji", complete=False,
+                untrusted=True, labels=labels)
+
+
+def visible_profile(device, expected):
+    """Displayed fields only. A name match is not proof of account identity."""
+    nodes = device.view()
+    require(expected.strip() and not any(n.get("identifier") in {
+        "com.Slack:id/message_input_field", "com.Slack:id/messages_list",
+        "com.Slack:id/replies_list"} for n in nodes))
+    toolbar = control(nodes, "toolbar")
+    require(device.visible(toolbar))
+    one(n for n in walk([toolbar]) if label(n) == "Profile" and device.visible(n))
+    listing = control(nodes, "profile_recyclerView")
+    header = control(walk([listing]), "profile_header_holder")
+    inside = viewport(device, listing)
+
+    def field(key):
+        values = [n for n in walk([header]) if n.get("identifier") == "com.Slack:id/profile_" + key]
+        if not values:
+            return None
+        node = one(values)
+        return (label(node) or None) if inside(node) else None
+
+    require(field("name") == expected)
+    return dict(status="ok", scope="visible_profile_header", complete=False,
+                untrusted=True, user_id=None, name=expected, title=field("title"),
+                presence_text=field("presence_text"))
 
 
 def channel_details(device, profile):
@@ -374,9 +783,11 @@ _VERIFIED_ROOT_JOIN = object()
 
 
 def scan(device, title, limit, query="", author="", thread=False, target=None,
-         *, oldest=None, latest=None, inclusive=False, cursor=None, include_reactions=False, allowed=None, include_parent=False, direction="older", file_profile=None):
+         *, oldest=None, latest=None, inclusive=False, cursor=None, include_reactions=False, allowed=None, include_parent=False, direction="older", file_profile=None, root_pin=None):
     require(direction in ("older", "newer"))
     forward = direction == "newer"
+    if root_pin is not None:
+        require(forward and thread and include_parent and target and cursor is None)
     if file_profile is not None:
         require(target and not thread and allowed is None and file_profile["channel"] == title)
         require(re.fullmatch(re.escape(target) + r"/p[0-9]{16}", file_profile["permalink"]))
@@ -404,6 +815,20 @@ def scan(device, title, limit, query="", author="", thread=False, target=None,
     def snapshot():
         listing = (thread_list if thread else channel_list)(device, title)
         require(device.visible(listing))
+        if root_pin is not None:
+            cards = [row for row in listing.get("children") or []
+                     if row.get("identifier") == "com.Slack:id/message_details_layout"]
+            require(cards or parent is not None)
+            if cards:
+                parts = list(walk([one(cards)]))
+                names = [n for n in parts if n.get("identifier") == "com.Slack:id/name"]
+                bodies = [n for n in parts if n.get("identifier") == "com.Slack:id/msg_text"]
+                if parent is None:
+                    require(names and bodies and viewport(device, listing)(one(names)))
+                if names:
+                    require(label(one(names)) == root_pin["author"])
+                if bodies:
+                    require(hashlib.sha256(label(one(bodies)).encode()).hexdigest() == root_pin["sha256"])
         return listing
 
     totals, verified = set(), set()
@@ -550,11 +975,12 @@ def _swipe_list(device, listing, reverse, *, retain_y=None):
     time.sleep(0.7)
 
 
-def _paginate(device, page, matches, context, limit, cursor, key, reverse=False, allow_repeated=False, boundary=None, empty_checkpoint=None, swipe=_swipe_list):
-    def checkpoint(rows):
-        raw = json.dumps([*context, rows], sort_keys=True).encode()
-        return hashlib.sha256(raw).hexdigest()
+def page_checkpoint(context, rows):
+    raw = json.dumps([*context, rows], sort_keys=True).encode()
+    return hashlib.sha256(raw).hexdigest()
 
+
+def _paginate(device, page, matches, context, limit, cursor, key, reverse=False, allow_repeated=False, boundary=None, empty_checkpoint=None, swipe=_swipe_list):
     prior = None
     gap = False
     token = None
@@ -576,7 +1002,7 @@ def _paginate(device, page, matches, context, limit, cursor, key, reverse=False,
         if key:
             signature = tuple(row[key] for row in rows)
             evidence = rows or (empty_checkpoint(listing) if empty_checkpoint else None)
-            token = checkpoint(evidence) if evidence else None
+            token = page_checkpoint(context, evidence) if evidence else None
             if index < 0 and cursor != token:
                 raise StaleCursor()
             if prior and not (not signature and listing.get(_VERIFIED_ROOT_JOIN)):
@@ -1184,6 +1610,27 @@ def open_device():
 def check_layout(device, kind, config):
     """Return only structural evidence from the same guards used by reads."""
     report = {"status": "matched", "layout": kind}
+    if kind == "search-tabs":
+        bar = control(device.view(), "nav_search_tab_layout")
+        require(device.visible(bar) and bar.get("type") == "android.widget.HorizontalScrollView")
+        tabs, active = [], []
+        for tab in bar["children"]:
+            if not device.visible(tab) or not tab.get("enabled", True):
+                continue
+            match = re.fullmatch(r"(Messages|DMs|Files|Canvases|Channels|People|Workflows) [0-9,]+[+]?", label(tab))
+            if not match:
+                continue
+            name = match[1]
+            require(name not in tabs and tab.get("type") == "android.widget.LinearLayout")
+            child = one(x for x in tab["children"] if x.get("type") == "android.widget.TextView")
+            require(device.visible(child) and label(child) == label(tab))
+            selected = tab.get("selected") is True
+            require(selected == (child.get("selected") is True))
+            require(selected or tab.get("clickable") is True)
+            tabs.append(name)
+            if selected:
+                active.append(name)
+        return report | {"tabs": tabs, "active": one(active)}
     if kind == "canvas-format":
         device.unlocked()
         require(device.foreground() == SLACK)
@@ -1267,30 +1714,98 @@ def check_layout(device, kind, config):
     return report | {"rows": len(rows)}
 
 
-def open_scan_thread(device, title, target, profile):
-    """Find the operator-pinned own parent in the already open solo channel."""
+def thread_opener_target(target, profile):
     match = re.fullmatch(r"https://([a-z0-9-]+(?:\.enterprise)?\.slack\.com)/archives/([CG][A-Z0-9]{7,})/p([0-9]{10})([0-9]{6})", target)
-    require(match and isinstance(profile, dict) and set(profile) == {"author","sha256"})
+    require(match and isinstance(profile, dict) and set(profile) in (
+        {"author", "sha256"}, {"author", "sha256", "peer_workspace"}))
+    if "peer_workspace" in profile:
+        require(isinstance(profile["peer_workspace"], str) and profile["peer_workspace"].strip())
     require(profile["author"].strip() and re.fullmatch("[0-9a-f]{64}", profile["sha256"]))
+    return match
+
+
+def private_group_header(device, nodes):
+    bar = list(walk([device.toolbar(nodes)]))
+    one(n for n in bar if label(n) == "Private" and device.visible(n))
+    one(n for n in bar if re.match(r"^(?:[2-9]|[1-9][0-9]+|[1-9][0-9]{0,2}(?:,[0-9]{3})+) members(?: •|$)", label(n))
+        and device.visible(n))
+
+
+def locate_read_only_peer(device, profile):
+    """Match one direct row without borrowing a sender identity or opening Reply."""
+    for nodes, listing in device.anchor_pages(True):
+        private_group_header(device, nodes)
+        matches = [row["text"] for row in extract(device, listing, "", profile["author"])
+                   if hashlib.sha256(row["text"].encode()).hexdigest() == profile["sha256"]]
+        if not matches:
+            continue
+        body = one(matches)
+        require(device.link(body, profile["author"]) == device.req["thread_ts"])
+        device.p["anchor"] = body
+        device.by_timestamp = False  # Never fall back to the Reply composer.
+        return
+    raise ValueError("parent_not_visible")
+
+
+def open_scan_thread(device, title, target, profile):
+    """Locate an operator-pinned parent in the current channel."""
+    match = thread_opener_target(target, profile)
+    peer = "peer_workspace" in profile
     device.p = dict(channel=title, channel_id=match[2], host=match[1], private=True,
-                    author=profile["author"], anchor_author=profile["author"], auto_open=True)
+                    author=None if peer else profile["author"],
+                    anchor_author=profile["author"], auto_open=True)
     device.req = dict(channel_id=match[2], thread_ts=match[3]+"."+match[4])
     nodes = device.view()
     device.header(nodes)
-    require(device.solo_channel(nodes))
     device.empty(nodes)
     device.hide_keyboard()
     device.scan_parent_margin = True
-    device.resolve_parent(body_digest=profile["sha256"])
+    if peer:
+        private_group_header(device, nodes)
+        link = target.rsplit("/", 1)[0]
+        details = verified_channel_details(device, {"workspace": profile["peer_workspace"],
+                                                    "channel": title}, link, from_channel=True)
+        require(details["channel_link"] == link)
+        device.wait_clipboard()
+        locate_read_only_peer(device, profile)
+    else:
+        require(device.solo_channel(nodes))
+        device.resolve_parent(body_digest=profile["sha256"])
     device.wait_clipboard()
     device.open_thread(readback=True)
     device.hide_keyboard()
+    if peer:
+        nodes = device.view()
+        device.empty(nodes)
+        device.reveal_parent(nodes)
+        require(device.thread_link(nodes) == device.req["thread_ts"])
+        device.wait_clipboard()
+        device.reveal_parent(device.view())
 
 
-def read(title, query, *, thread=False, author="", limit=None, target=None, search_profile=None, members_profile=None, opener=None, **filters):
+def read(title, query, *, thread=False, author="", limit=None, target=None, search_profile=None, members_profile=None, opener=None, channel_search=None, **filters):
+    if channel_search is not None:
+        require(limit and target and filters.get("cursor") is None)
+        require(filters.get("allowed") is None)
+        channel_link = target
+        if thread:
+            require(filters.get("direction") == "newer" and filters.get("include_parent") is True)
+            thread_opener_target(target, opener)
+            require("peer_workspace" not in opener)
+            channel_link = target.rsplit("/", 1)[0]
+        else:
+            require(opener is None)
+        require(search_profile is None and members_profile is None)
+        require(isinstance(channel_search, dict) and set(channel_search) == {"workspace", "channel"})
+        require(channel_search["channel"] == title and isinstance(channel_search["workspace"], str)
+                and channel_search["workspace"].strip())
     device = open_device()
+    if channel_search is not None:
+        details = verified_channel_details(device, channel_search, channel_link, from_search=True)
+        require(details["channel_link"] == channel_link)
     if opener is not None:
         open_scan_thread(device, title, target, opener)
+        filters["root_pin"] = opener
     if members_profile is not None:
         if limit is not None:
             return scan_members(device, members_profile, limit, query, **filters)

@@ -89,3 +89,180 @@ class Details(unittest.TestCase):
         self.assertIsNone(state(row("First"),row("Second")))
         self.assertIsNone(state(n("msg_text","Canvas. Untitled")))
         self.assertIsNone(state(dict(row("Untitled"),enabled=False)))
+
+    def test_discover_channel_id(self):
+        sheet = [n("item", s) for s in ("#demo", "Messages", "Members", "Settings & details", "Open more actions")]
+        menu = [n("item", s) for s in ("Channel details", "Copy channel link")]
+        link = "https://demo.slack.com/archives/C12345678"
+        def run(first, second, **kwargs):
+            self.ui.tap = Mock()
+            self.ui.copy_link = Mock(side_effect=[first, second])
+            self.ui.view = Mock(side_effect=[sheet, menu, sheet, menu, sheet, list(walk([self.root]))])
+            return reader.verified_channel_details(self.ui, self.profile, None,
+                                                   discover_host="demo.slack.com", **kwargs)
+        for wrong in (link.replace("demo.", "other."), link+"/p1700000000000001",
+                      link+"?invite=1", link.replace("/C", "/D"), link.replace(".com/", ".com.evil/")):
+            with self.assertRaises(ValueError):
+                run(wrong, wrong)
+            self.assertEqual(self.ui.copy_link.call_count, 1)
+        with self.assertRaises(ValueError):
+            run(link, link[:-1]+"9")
+        result = run(link, link)
+        self.assertEqual(result["channel_id"], "C12345678")
+        self.assertEqual(result["channel_link"], link)
+        self.assertEqual(self.ui.copy_link.call_count, 2)
+        self.profile["workspace"] = "Other"
+        with self.assertRaises(ValueError):
+            run(link, link)
+
+    def channel_page(self):
+        title = n("title", "demo")
+        bar = dict(n("toolbar_compose", children=[title]), clickable=True)
+        listing = n("messages_list")
+        listing["rect"].update(y=100, height=500)
+        self.ui.tap = Mock()
+        return [bar, listing, n("message_input_field")]
+
+    def test_open_channel_safely(self):
+        for reason in ("wrong", "draft", "thread", "disabled", "overlap"):
+            nodes = self.channel_page()
+            if reason == "wrong":
+                nodes[0]["children"][0]["text"] = "other"
+            elif reason == "draft":
+                nodes[-1]["text"] = "draft"
+            elif reason == "thread":
+                nodes.append(n("replies_list"))
+            elif reason == "disabled":
+                nodes[0]["clickable"] = False
+            else:
+                nodes[0]["rect"]["y"] = 100
+            self.ui.view = Mock(return_value=nodes)
+            with self.assertRaises(ValueError):
+                reader.open_details_panel(self.ui, "demo")
+            self.ui.tap.assert_not_called()
+
+    def test_open_and_restore(self):
+        nodes = self.channel_page()
+        self.ui.view = Mock(return_value=nodes)
+        reader.open_details_panel(self.ui, "demo")
+        self.ui.tap.assert_called_once_with(nodes[0])
+        self.ui.back = Mock()
+        reader.restore_details_channel(self.ui, "demo")
+        self.ui.back.assert_called_once()
+        self.ui.tap.assert_called_once()
+
+class SearchNavigation(unittest.TestCase):
+    def setUp(self):
+        from unittest.mock import patch
+        self.enterContext(patch("time.sleep"))
+        self.ui = Channel()
+        self.ui.size = (780, 838)
+        self.field = dict(n("nav_search_text_input"), type="android.widget.MultiAutoCompleteTextView", focused=True)
+        self.row = dict(n("", children=[n("channel_icon"), n("channel_name", "demo-\u200broom")]),
+                        type="android.view.ViewGroup", clickable=True)
+        self.listing = n("recyclerview", children=[self.row])
+        self.bar = n("nav_search_bar", children=[self.field])
+        self.ui.view = lambda: list(walk([self.bar, self.listing]))
+        self.ui.fill = Mock(side_effect=lambda text: self.field.update(text=text))
+        self.ui.tap = Mock()
+
+    def test_unique(self):
+        reader.navigate_channel(self.ui, "demo-room")
+        self.ui.tap.assert_called_once_with(self.row)
+        self.ui.fill.assert_called_once_with("demo-room")
+
+    def test_ambiguous(self):
+        for rows in ([self.row, self.row], [n("title","demo-room")],
+                     [dict(self.row, children=[n("channel_icon"), n("channel_name","demo-room2")])]):
+            self.listing["children"] = rows
+            with self.assertRaises(ValueError):
+                reader.navigate_channel(self.ui, "demo-room")
+            self.ui.tap.assert_not_called()
+            self.assertEqual(self.field["text"], "")
+
+    def test_existing_search(self):
+        self.field["text"] = "existing"
+        with self.assertRaises(ValueError):
+            reader.navigate_channel(self.ui, "demo-room")
+        self.ui.tap.assert_not_called()
+        self.ui.fill.assert_not_called()
+
+    def test_moving(self):
+        from copy import deepcopy
+        moved = deepcopy(self.row)
+        moved["rect"]["y"] += 1
+        self.listing["rect"]["height"] = 100
+        def views():
+            result = deepcopy(list(walk([self.bar, self.listing])))
+            if self.field["text"]:
+                self.listing["children"] = [moved]
+            return result
+        self.ui.view = views
+        with self.assertRaises(ValueError):
+            reader.navigate_channel(self.ui, "demo-room")
+        self.ui.tap.assert_not_called()
+
+    def test_discover_from_search(self):
+        from unittest.mock import patch
+        profile = {"workspace": "Example", "channel": "demo"}
+        url = "https://demo.slack.com/archives/C12345678"
+        sheet = [n("item", s) for s in ("#demo", "Messages", "Members", "Settings & details", "Open more actions")]
+        menu = [n("item", s) for s in ("Channel details", "Copy channel link")]
+        details = n("channel_details_container_motion_layout", children=[
+            n("channel_name", "demo"), n("workspace_name", "Example"),
+            n("channel_description", "Test")])
+        self.ui.copy_link = Mock(return_value=url)
+        self.ui.back = Mock()
+        channel = Details.channel_page(self)
+        self.ui.view = Mock(side_effect=[channel, channel, sheet, menu, sheet, menu,
+                                         sheet, list(walk([details])), channel])
+        with patch.object(reader, "navigate_channel") as navigate:
+            result = reader.verified_channel_details(
+                self.ui, profile, None, discover_host="demo.slack.com", from_search=True)
+        navigate.assert_called_once_with(self.ui, "demo")
+        self.assertEqual(self.ui.copy_link.call_count, 2)
+        self.assertEqual(result["channel_id"], "C12345678")
+        self.ui.back.assert_called_once()
+
+    def test_invalid_host_before_search(self):
+        from unittest.mock import patch
+        with patch.object(reader, "navigate_channel") as navigate:
+            for host in ("", "demo.slack.com.invalid", "https://demo.slack.com"):
+                with self.assertRaises(ValueError):
+                    reader.verified_channel_details(self.ui, {"channel": "demo"},
+                                                    None, discover_host=host, from_search=True)
+            navigate.assert_not_called()
+
+    def test_retained_exact_query(self):
+        self.field.update(text="demo-room", focused=False)
+        reader.navigate_channel(self.ui, "demo-room")
+        self.ui.tap.assert_called_once_with(self.row)
+        self.ui.fill.assert_not_called()
+
+    def test_retained_query_protections(self):
+        self.field.update(text="demo-room", focused=False)
+        for extra in (dict(n("another_input"), focused=True), n("nav_search_tab_layout"),
+                      n("message_input_field")):
+            self.ui.view = lambda: list(walk([self.bar, self.listing, extra]))
+            with self.assertRaises(ValueError):
+                reader.navigate_channel(self.ui, "demo-room")
+        self.ui.view = lambda: list(walk([self.bar, self.listing]))
+        self.listing["children"].append(self.row)
+        with self.assertRaises(ValueError):
+            reader.navigate_channel(self.ui, "demo-room")
+        self.ui.tap.assert_not_called()
+        self.ui.fill.assert_not_called()
+
+    def test_retained_query_changes(self):
+        self.field.update(text="demo-room", focused=False)
+        original = self.ui.view
+        self.ui.view = Mock(side_effect=original)
+        def snapshot():
+            if self.ui.view.call_count >= 3:
+                self.field["text"] = "changed"
+            return original()
+        self.ui.view.side_effect = snapshot
+        with self.assertRaises(ValueError):
+            reader.navigate_channel(self.ui, "demo-room")
+        self.ui.tap.assert_not_called()
+        self.ui.fill.assert_not_called()

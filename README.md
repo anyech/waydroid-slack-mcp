@@ -332,17 +332,27 @@ Slack or Android preferences. A mismatched label stops scheduling after
 the initial long press; inspect manually and do not retry. Enable WAYDROID_SLACK_SCHEDULE=1 for
 both the operator digest command and the server. Use a fresh grant for
 slack_schedule_message with channel_id, message and post_at (integer Unix
-seconds at a whole minute). Only same-day plain-text top-level channel posts and self-DMs are supported.
+seconds at a whole minute). Plain-text top-level channel posts and self-DMs default to today.
+Set schedule_tomorrow=true in the trusted grant profile for next-day
+times within the same calendar month. The native date picker must show
+the exact day and year, and the final sheet must say Tomorrow. Crossing
+local midnight during menu navigation stops the attempt. The calendar and
+Tomorrow label were checked on Android without booking. Next-day banner
+wording and actual delivery remain unverified.
 D-prefixed destinations require the self_dm profile, the (you) header and an
 attested native anchor. No scheduling to another person's DM. Self-DM scheduling
 has been exercised on one English Android layout. Allow several minutes for preparation. Ambiguous
-local times are rejected. No background job or API is used.
+local times are rejected. Today means the local calendar date, including
+the 25-hour fall-back day (offline-tested). No background job or API is used.
 
 The grant covers the exact instant. Approve only if an accidental immediate
 send is acceptable: a misread long press can send now. The adapter reserves
 the attempt before touching Send. It requires the correct date, zone and
 time on the final sheet. A scheduled result is evidence of Slack's
 confirmation banner, **not proof of delivery**. A replay is historical.
+If preparation exhausts the booking window, the tool returns
+`not_submitted / schedule_window_elapsed_check_draft` before reserving the
+attempt. Inspect the composer; changing the time requires a new approval.
 On schedule_unknown, a timeout or a lost response, do not retry. Inspect
 the conversation and Slack's Scheduled tab manually. Do not clear the
 ledger or send a replacement. After a successful booking, call
@@ -757,3 +767,236 @@ contain only the root. For a longer scan, set `pages` to 16 instead of 1.
 A single native test call found the offscreen root and both known replies
 in nine thread viewports (66 seconds). Allow time for navigation and link
 checks. The result still has `complete:false`; see [evidence](docs/parity.md).
+
+### Native search tab calibration
+
+With Slack Android already on a search results page, run
+`waydroid-slack-mcp --check-layout search-tabs`. This device-locked check
+reports recognized visible English tab names and the selected tab only.
+It does not type, switch tabs, return query text, counts or results, or
+establish access to any directory. A live Android check recognized Messages,
+DMs, Files, Canvases, Channels, People and Workflows. An absent tab does
+not prove the feature is unavailable.
+
+### Open profile header (optional)
+
+Set WAYDROID_SLACK_PROFILE_NAME to the exact display name to enable
+`slack_read_visible_profile` with no arguments. On an already open English
+Profile page it reads the name, visible title and presence text only.
+No navigation, clipboard or contact fields. Treat these fields as untrusted.
+A display name is not unique and does not authenticate a workspace or recipient.
+The tool returns user_id=null and complete=false. A live self-profile test
+matched all three fields and rejected a different configured name.
+
+### Exact handle suggestion (optional)
+
+Set WAYDROID_SLACK_SUGGESTION_HANDLE to one handle without @. With that exact
+handle already entered in the focused Slack search box, call
+`slack_read_user_suggestion` with no arguments. It inspects visible direct user
+suggestions only, without typing, submitting search, selecting a result or
+opening a DM. A live self-handle matched and a different handle was refused.
+Not a directory listing: no match is inconclusive, user_id is null, and the
+display name does not establish workspace or recipient identity.
+
+### Visible channel suggestions (optional)
+
+Set WAYDROID_SLACK_CHANNEL_PREFIX to a lowercase channel prefix without #,
+using letters, digits, underscores or hyphens. With the same prefix already
+typed in focused Slack search, call `slack_read_channel_suggestions` with no
+arguments. It reads visible channel rows only; it never types or selects.
+A live prefix matched the test channel and a mismatched prefix was refused.
+Duplicate names are retained. Missing suggestions are inconclusive; these
+names are neither a workspace directory nor evidence of channel identity.
+
+### Query from empty autocomplete (optional)
+
+Set WAYDROID_SLACK_QUERY_SUGGESTIONS=1 and one or both of the handle and
+prefix settings above. Call `slack_query_suggestions` with `{"kind":"user"}`
+or `{"kind":"channel"}`. The tool types only the configured token into an
+already focused empty search field. It does not press Enter or select a row.
+It waits for matching visible suggestions, then clears only the unchanged
+query and checks for an empty field. On interruption inspect the field;
+a query may remain. Slack may process or remember typed searches.
+The caller cannot supply arbitrary query text. Suggestions do not establish
+stable identity or complete directory coverage. A live Android session
+returned the self handle and test channel in consecutive calls.
+
+For partial people lookup set WAYDROID_SLACK_PEOPLE_PREFIX separately
+(1–80 ASCII letters, digits, dots, underscores or hyphens) and enable
+WAYDROID_SLACK_QUERY_SUGGESTIONS=1. Use `{"kind":"people"}` to return visible
+display names or handles beginning with the configured prefix, ignoring case.
+Namesakes remain separate. Unknown handles and IDs are null; arbitrary
+subtitle text is not returned. Empty placeholder rows are skipped. No matches
+are inconclusive. A live self prefix returned one candidate; multiple
+namesakes have synthetic coverage only.
+
+To match a later part of a display name, set WAYDROID_SLACK_NAME_PREFIX
+to a single letter-only token (1–80 characters, excluding OR), enable
+WAYDROID_SLACK_QUERY_SUGGESTIONS=1 and request `{"kind":"name"}`.
+It matches the start of any whitespace-separated display-name component,
+case-insensitively, not an account-only match or a substring inside a word.
+This separate option does not widen the existing people filter.
+A live Android check matched the second component of a self display name.
+Results remain visible suggestions, not authenticated identities.
+
+### Visible custom emoji labels (optional)
+
+Set WAYDROID_SLACK_CUSTOM_EMOJI=1 and open the English Emoji picker on
+Custom with its search field empty. Call `slack_list_visible_custom_emoji`
+with no arguments. It only reads visible image labels; it does not navigate,
+select emoji, add reactions or send. Labels may contain spaces or come from
+packs and are not guaranteed shortcodes, aliases, image URLs or IDs.
+It excludes the bottom-edge row, which Android can clip. A live test read
+10 labels and rejected the Frequently used category. No full directory or
+workspace identity is inferred.
+
+To permit sheet expansion, additionally set WAYDROID_SLACK_EXPAND_EMOJI=1
+and pass `{"expand":true}`. This mode may tap the labeled drag handle once,
+leaving the picker expanded. It checks the original label prefix after expansion.
+An already expanded sheet is read without toggling it. Live Android calls
+returned 10, 90 and 90 labels with matching order. This is not pagination or
+a complete custom emoji inventory. Without the option, no tap is requested.
+
+For bounded scrolling additionally set WAYDROID_SLACK_SCROLL_EMOJI=1 and
+request `pages` (1–8) from the top of the expanded Custom category. The
+picker remains at its new position. Each page retains its own image labels;
+`overlap` reports a unique contiguous suffix/prefix match, not stable IDs.
+The scan stops on repeated views and rejects missing or ambiguous overlaps.
+A live three-screen run returned 90, 100 and 99 labels with 60 and 50
+overlapping observations. No claim of complete enumeration or unique codes.
+
+Pass the returned `next_cursor` as `cursor` with `pages` (without expansion)
+to continue on the unchanged expanded Custom grid. A cursor checks labels
+and geometry; it is not authorization or a workspace ID. The checkpoint
+page is not replayed. The first overlap on resume is with the previous
+call's final page. A repeated view ends the run without a cursor, not
+proof of completion. Live separate stdio sessions resumed with 40 matching
+boundary labels and refused a stale cursor after scrolling.
+
+### Discover the ID of an open channel
+
+With WAYDROID_SLACK_DETAILS_PROFILE set to the expected channel and workspace
+display names, set WAYDROID_SLACK_DISCOVER_HOST to the exact Slack hostname
+(e.g. demo.slack.com) and omit WAYDROID_SLACK_DETAILS_LINK. From the open
+channel panel call slack_read_channel_details with {}. It copies the canonical
+channel link twice, requiring the same host and ID, then checks the two names
+in Settings & details. This overwrites the Android clipboard and changes the
+view. A configured fixed link always takes precedence; no discovery fallback.
+A live test returned the known channel ID without supplying it to the client.
+This is not a team ID, permission to write, or automatic navigation by name.
+
+With either the fixed channel link or discovery host configured, pass
+`{"from_channel":true}` to start directly on the matching channel's Messages
+screen with an empty composer. The tool opens the panel via the channel
+header and checks that it returned to Messages before reporting success.
+On failure inspect the current view; it may remain on a menu or details page.
+A live single-member channel check returned the expected ID, workspace and
+member count and restored the empty Messages screen. It does not switch to
+a channel from search or verify an arbitrary workspace before opening the panel.
+
+### Navigate to a pinned channel from autocomplete
+
+With the details profile and exact channel link configured, enable
+WAYDROID_SLACK_NAVIGATE_CHANNEL=1 and call slack_read_channel_details with
+`{"from_search":true}` instead of from_channel. Start with a focused empty
+Slack search box or the exact retained channel query. The tool fills only an empty box, checks
+a unique visible exact channel row twice and opens it once. It then checks
+the native link and workspace display name and returns to channel Messages.
+It never submits a search, joins a channel or sends a message. Slack may
+remember the query or mark a channel read **before** its ID can be checked.
+Use only where opening a same-name candidate is acceptable. A failed jump
+can leave a different view open; inspect it rather than retrying blindly.
+A live single-member channel test matched ID, workspace and member count.
+
+For explicit name-based discovery without a known channel ID, omit
+WAYDROID_SLACK_DETAILS_LINK, set WAYDROID_SLACK_DISCOVER_HOST to the exact
+Slack hostname and set WAYDROID_SLACK_NAVIGATE_CHANNEL=discover. The value
+1 still requires a pinned link. With the details profile configured, request
+`{"from_search":true}` from a focused empty search field or an exact retained query. This opens a unique
+visible exact channel suggestion **before** workspace verification; use only
+when the possible read-state change is acceptable. The native channel link
+must match twice and the displayed workspace and channel must agree.
+If Slack retains the exact channel name on return, the tool can reuse it
+without typing even when the search box loses focus. A different query,
+another focused control or an ambiguous candidate stops navigation. The
+retained-query path was verified on Android with a fresh MCP client. This was verified for a single-member test channel without
+supplying its ID. It is not workspace-wide enumeration or permission to send.
+
+### Start a linked channel history scan from autocomplete
+
+For a known channel set WAYDROID_SLACK_SCAN_FROM_SEARCH=1 in addition to
+WAYDROID_SLACK_NAVIGATE_CHANNEL=1, WAYDROID_SLACK_DETAILS_PROFILE and
+WAYDROID_SLACK_DETAILS_LINK. The scan title must equal the profile channel,
+and WAYDROID_SLACK_SCAN_CHANNEL_LINK_TARGET must equal the fixed details
+link. Call slack_scan_channel with
+`{"from_search":true,"pages":1,"include_links":true}`.
+A single locked operation opens the unique visible channel suggestion,
+validates the native channel URL and workspace and checks each returned
+message link. This can mark a channel read before verification and overwrites
+the clipboard. The scan starts at Slack's restored position, not necessarily
+the newest message. For continuation omit from_search and supply the cursor.
+Restricted allowlist mode never enables navigation. A live private-channel
+test returned two linked rows, both in the expected channel. This is partial.
+
+### Start a pinned thread scan from autocomplete
+
+Enable the same search navigation and fixed details link as for a channel
+history scan. Set the thread scan title to the configured channel name,
+the thread link target to a canonical parent permalink in that channel,
+and THREAD_OPENER (WAYDROID_SLACK_THREAD_OPENER) to the calibrated author
+and body digest described above. Request slack_scan_thread with
+`{"from_search":true,"include_links":true,"include_parent":true,"direction":"newer","pages":16}`.
+Do not combine with open_from_channel or a cursor. Navigation may mark the
+channel read and replaces clipboard contents. Only your own pinned parent
+in a single-member private channel is supported. A live 14-screen run
+matched the parent and three known reply timestamps in order without a
+gap warning. This is partial, not proof of general thread completeness.
+
+### Existing peer threads in open private groups (experimental)
+
+Only for explicitly authorized channel history reads. To opt in, add
+`peer_workspace` (exact workspace display name) to the thread opener JSON
+alongside the parent author's display name and exact body SHA-256.
+Use open_from_channel with include_links, include_parent and direction=newer.
+Do not use from_search or a cursor for this initial call. The channel must
+already be open with an empty composer, a private marker and multiple members.
+The reader checks the pinned channel URL and workspace, looks for a visible
+author and matching body, checks the native parent link, opens an existing
+thread via its reply count, and verifies the parent link again. It can change
+read state, navigation and clipboard. It does not send, type, or require a
+sender witness; these checks do not authorize writing. Sending a peer reply
+still requires the separate approval and editable witness. Display names do
+not prove user IDs. Synthetic coverage only; not verified on a live group.
+
+### Open an existing pinned canvas from Messages (experimental)
+
+Set WAYDROID_SLACK_CANVAS_FROM_CHANNEL=1 together with WAYDROID_SLACK_CANVAS_SHA256,
+WAYDROID_SLACK_DETAILS_PROFILE and a fixed WAYDROID_SLACK_DETAILS_LINK.
+Call slack_read_visible_canvas with `{"from_channel":true}` on the matching
+channel's Messages screen with an empty composer. The reader verifies the
+channel link and workspace, requires a single existing canvas entry, checks
+the entry again, opens it and waits for nonblank editor text. The native
+canvas link must match the configured digest and host. This changes the
+view and clipboard and may leave the canvas open. Never use Add canvas as
+a probe. A live editor exposed only a newline, correctly rejected as
+insufficient evidence. End-to-end nonblank read via this route is unverified.
+
+For an explicit blank-editor diagnosis, pass `{"diagnose_blank":true}`
+to slack_read_visible_canvas. This permits copying the native link even
+when only placeholder text is exposed. If the pinned link matches and the
+same blank editor state is present before and after the copy, the result
+is unavailable / canvas_text_not_exposed with no text. This does not mean
+the remote document is empty or safe to replace. Default reads and edits
+still reject blank input without tapping the actions menu.
+
+### Calibrate a native canvas link without exporting the editor
+
+On an independently identified, authorized open canvas, run
+`uv run --locked waydroid-slack-mcp --canvas-fingerprint demo.slack.com`
+with the actual Slack hostname. This operator-only command opens the menu
+twice and overwrites the Android clipboard; it clears its own copied links
+when still current. It requires matching native link digests on that host
+and stable editor snapshots. The result contains only status, link_sha256
+and text_exposed. It does not save or authorize anything automatically.
+Keep the digest private. Compare a fresh observation after reopening;
+a matching link is not a document revision or server persistence proof.

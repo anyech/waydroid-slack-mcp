@@ -14,6 +14,212 @@ def n(key, text="", children=None):
 
 
 class ChannelTests(unittest.TestCase):
+    def test_reply_card_changed_at_link(self):
+        from copy import deepcopy
+        for timing in ("before", "after"):
+            for change in ("file", "author", "failed", "duplicate"):
+                with self.subTest(timing=timing, change=change):
+                    a = self.history()
+                    a.req["files"] = ["report.html"]
+                    row = n("message_layout", children=[
+                        n("msg_text", "answer"), n("name", "Me"), n("file_name", "report.html")])
+                    page = [n("toolbar_subtitle", a.subtitle()), n("replies_list", children=[row]),
+                            n("message_input_field")]
+                    changed = deepcopy(page)
+                    parts = changed[1]["children"][0]["children"]
+                    if change == "file":
+                        parts[2]["text"] = "other.html"
+                    elif change == "author":
+                        parts[1]["text"] = "Other"
+                    elif change == "duplicate":
+                        changed[1]["children"].append(deepcopy(row))
+                    else:
+                        parts.append(n("status", "failed"))
+                    a.view = Mock(side_effect=[changed if timing == "before" else page, changed])
+                    a.cleanup = Mock()
+                    a.press_message = Mock()
+                    a.copy_message_url = Mock(return_value=(
+                        "https://test.slack.com/archives/C12345678/p1700000000000003"
+                        "?thread_ts=1700000000.000001&cid=C12345678"))
+                    with self.assertRaises(ValueError):
+                        a.confirm_reply(page)
+                    if timing == "before":
+                        a.press_message.assert_not_called()
+                    a.cleanup.assert_not_called()
+                    self.assertFalse(getattr(a, "receipt", None))
+
+    def snippet_case(self):
+        a = self.history()
+        a.req["files"] = ["report.html"]
+        a.p["anchor_author"] = "Peer"
+        preview = n("snippet_preview_view", children=[
+            n("snippet_preview_text", "failed retry pending sent using")])
+        row = n("message_layout", children=[n("msg_text", "answer"), n("name", "Me"), preview])
+        listing = n("replies_list", children=[
+            n("msg_details_footer_thread_info_label", "12 replies"),
+            n("message_layout", children=[n("msg_text", "old"), n("name", "Peer")]), row])
+        screen = [n("toolbar_subtitle", a.subtitle()), listing, n("message_input_field")]
+        menu = [n("title", "report.html"), n("action", "Copy link")]
+        a.view = Mock(side_effect=[menu, screen, screen, screen])
+        a.back = Mock()
+        a.cleanup = Mock()
+        a.press_message = Mock()
+        a.copy_message_url = Mock(return_value=(
+            "https://test.slack.com/archives/C12345678/p1700000000000003"
+            "?thread_ts=1700000000.000001&cid=C12345678"))
+        return a, screen, row, menu
+
+    def test_same_card_snippet(self):
+        a, screen, row, _ = self.snippet_case()
+        self.assertTrue(a.confirm_reply(screen))
+        a.tap.assert_called_once_with(row["children"][2], True)
+        a.copy_message_url.assert_called_once_with(True)
+        self.assertEqual(a.receipt["message_ts"], "1700000000.000003")
+
+    def test_snippet_negative(self):
+        for problem in ("status", "filename", "duplicate", "parent", "replaced", "other_row"):
+            with self.subTest(problem=problem):
+                self.setUp()
+                a, screen, row, menu = self.snippet_case()
+                if problem == "status":
+                    row["children"].append(n("status", "failed"))
+                elif problem == "filename":
+                    menu[0]["text"] = "wrong.html"
+                elif problem == "duplicate":
+                    row["children"].append(n("snippet_preview_view"))
+                elif problem == "replaced":
+                    from copy import deepcopy
+                    changed = deepcopy(screen)
+                    changed[1]["children"][2]["children"][1]["text"] = "Other"
+                    a.view = Mock(side_effect=[menu, changed])
+                elif problem == "parent":
+                    a.copy_message_url.return_value = a.copy_message_url.return_value.replace(
+                        "000001&", "000009&")
+                else:
+                    screen[1]["children"][1]["children"].append(row["children"].pop())
+                    a.view = Mock(return_value=screen)
+                with self.assertRaises(ValueError):
+                    a.confirm_reply(screen)
+                a.cleanup.assert_not_called()
+
+    def test_delayed_reply_attachment(self):
+        a = self.history()
+        a.req["files"] = ["report.html"]
+        a.cleanup = Mock()
+        a.reply_evidence = Mock()
+
+        def thread(*files):
+            row = n("message_layout", children=[
+                n("msg_text", "answer"), n("name", "Me"),
+                *(n("file_name", f) for f in files),
+            ])
+            return [n("toolbar_subtitle", a.subtitle()),
+                    n("replies_list", children=[row]), n("message_input_field")]
+
+        a.view = Mock(return_value=thread("report.html"))
+        self.assertTrue(a.confirm_reply(thread()))
+        a.view.assert_called_once()
+        a.reply_evidence.assert_called_once()
+        a.tap.assert_not_called()
+
+        a.view.reset_mock()
+        a.reply_evidence.reset_mock()
+        with self.assertRaises(ValueError):
+            a.confirm_reply(thread("other.html"))
+        a.view.assert_not_called()
+        a.reply_evidence.assert_not_called()
+
+        a.view.return_value = thread()
+        with self.assertRaises(ValueError):
+            a.confirm_reply(thread())
+        self.assertEqual(a.view.call_count, 5)
+        a.reply_evidence.assert_not_called()
+        a.cleanup.assert_called_once()
+        a.tap.assert_not_called()
+
+    def test_peer_reentry_direction(self):
+        from unittest.mock import patch
+
+        for start in (0, 2):
+            with self.subTest(start=start), patch("time.sleep"):
+                a = self.peer()
+                del a.anchor_pages
+                # Latest, editable witness, peer's parent (newest first).
+                posts = [("Third", "recent"), ("Me", "mine"), ("Other", "question")]
+                position = [start]
+                a.by_timestamp = True
+                a.p["anchor"] = "question"
+
+                def view():
+                    author, text = posts[position[0]]
+                    listing = n("messages_list", children=[
+                        n("message_layout", children=[n("name", author), n("msg_text", text)])
+                    ])
+                    listing["rect"] = dict(x=0, y=95, width=780, height=619)
+                    return [n("toolbar_compose", children=[n("title", "general")]),
+                            n("message_input_field"), listing]
+
+                def swipe(shell, command):
+                    self.assertEqual(shell, "shell")
+                    fields = command.split()
+                    self.assertEqual(fields[:2], ["input", "swipe"])
+                    step = 1 if int(fields[5]) > int(fields[3]) else -1
+                    position[0] = min(2, max(0, position[0] + step))
+
+                a.view = view
+                a.unlocked = Mock()
+                a.foreground = Mock(return_value="com.Slack")
+                a.adb = swipe
+                a.attest()
+                self.assertEqual(position[0], 2)
+                self.assertEqual(a.link.call_count, 2)
+
+    def peer(self):
+        a = Channel()
+        a.size = self.a.size
+        a.p = self.a.p.copy()
+        a.req = self.a.req.copy()
+        a.p.update(auto_open=True)
+        a.wait_clipboard = Mock()
+        del a.p["anchor"], a.p["witness"]
+        def page(author, body):
+            return [], n("messages_list", children=[
+                n("message_layout", children=[n("name",author), n("msg_text",body)])])
+        a.anchor_pages = Mock(side_effect=[
+            [page("Me","mine")], [page("Other","question")]])
+        a.link = Mock(side_effect=[a.p["witness_ts"], a.p["anchor_ts"]])
+        return a
+
+    def test_peer_separate_pages(self):
+        a = self.peer()
+        a.attest()
+        self.assertEqual(a.p["anchor"], "question")
+        self.assertEqual(a.link.call_args_list[0].args, ("mine",))
+        self.assertEqual(a.link.call_args_list[1].args, ("question","Other"))
+
+    def test_peer_older_witness(self):
+        a = self.peer()
+        a.p["witness_ts"] = "1699999999.000000"
+        a.link.side_effect = [a.p["witness_ts"], a.p["anchor_ts"]]
+        a.resolve_parent(history=True)
+        self.assertTrue(a.anchor_pages.call_args.kwargs["newer"])
+
+    def test_peer_no_authority(self):
+        for bad in ("", "bad", self.a.p["anchor_ts"]):
+            a = self.peer()
+            a.p["witness_ts"] = bad
+            with self.assertRaises(ValueError):
+                a.attest()
+            a.link.assert_not_called()
+
+    def test_peer_invalid_evidence(self):
+        for stamps in (["1700000000.000003"], ["1700000000.000002","1700000000.000004"]):
+            a = self.peer()
+            a.link.side_effect = stamps
+            with self.assertRaises(ValueError):
+                a.attest()
+            self.assertNotIn("anchor",a.p)
+
     def setUp(self):
         self.a = Channel()
         self.a.size = (780, 838)
