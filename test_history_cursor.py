@@ -57,3 +57,58 @@ class HistoryCursor(unittest.TestCase):
         with self.assertRaises(ValueError):
             reader.scan(self.device, "demo", 1, oldest=ROOT)
         self.device.view.assert_not_called()
+
+    def test_count_stop_then_immediate_repeat(self, sleep):
+        from parity_reads import thread_traversal
+        from test_channel import n
+        target = BASE + "/p" + ROOT.replace(".", "")
+        url = A + "?thread_ts=" + ROOT + "&cid=C12345678"
+        first = screen("parent",thread=True)
+        card = first[1]["children"][0]
+        card["identifier"]="com.Slack:id/message_details_layout"
+        footer = n("msg_details_footer_thread_info_label","1 reply")
+        footer["rect"]["y"]=80
+        card["children"].append(footer)
+        reply=screen("reply",thread=True)
+        self.device.view.side_effect=lambda:reply if self.device.adb.called else first
+        self.device.copy_message_url.side_effect=[target,url,url,url]
+        opts=dict(thread=True,target=target,include_parent=True,direction="newer")
+        start=reader.scan(self.device,"demo",16,**opts)
+        self.assertEqual(start["stop"],"reply_count_matched")
+        end=reader.scan(self.device,"demo",1,cursor=start["next_cursor"],**opts)
+        self.assertEqual(end["stop"],"repeated_view")
+        self.assertFalse(end["complete"])
+        self.assertIsNone(end["next_cursor"])
+        refs=[dict(status="confirmed",message_ts="1700000000.000002",permalink=url)]
+        self.assertEqual(thread_traversal(refs,[start,end]),"no_progress")
+        self.assertEqual(thread_traversal(refs,[start,dict(end,resume_cursor="b"*64)]),"chain")
+        self.assertEqual(thread_traversal(refs,[dict(start,reply_coverage=None),end]),"coverage_conflict")
+        self.assertEqual(self.device.adb.call_count,2)
+
+    def test_forward_stalled_versus_filtered_progress(self, sleep):
+        from parity_reads import thread_traversal
+        target = BASE + "/p" + ROOT.replace(".", "")
+        reply_url = A + "?thread_ts=" + ROOT + "&cid=C12345678"
+        first = screen("parent",thread=True)
+        first[1]["children"][0]["identifier"]="com.Slack:id/message_details_layout"
+        reply=screen("reply",thread=True)
+        reply[1]["children"][0]["rect"]["height"]=300
+        self.device.view.side_effect=lambda:reply if self.device.adb.called else first
+        self.device.copy_message_url.side_effect=[target,reply_url,reply_url,reply_url]
+        opts=dict(thread=True,target=target,include_parent=True,direction="newer")
+        start=reader.scan(self.device,"demo",2,**opts)
+        end=reader.scan(self.device,"demo",1,cursor=start["next_cursor"],**opts)
+        self.assertEqual(end["pages"],[[]])
+        self.assertEqual(end["stop"],"repeated_view")
+        self.assertFalse(end["complete"])
+        self.assertEqual(end["continuation_status"],"no_progress")
+        refs=[dict(status="confirmed",message_ts="1700000000.000002",permalink=reply_url)]
+        self.assertEqual(thread_traversal(refs,[start,end]),"no_progress")
+        self.device.adb.reset_mock()
+        self.device.copy_message_url.side_effect=[target,reply_url,reply_url,
+            B+"?thread_ts="+ROOT+"&cid=C12345678"]
+        start=reader.scan(self.device,"demo",2,query="none",**opts)
+        changed=reader.scan(self.device,"demo",1,query="none",cursor=start["next_cursor"],**opts)
+        self.assertEqual(changed["pages"],[[]])
+        self.assertNotEqual(changed.get("continuation_status"),"no_progress")
+        self.assertTrue(changed["gap_detected"])

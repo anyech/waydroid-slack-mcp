@@ -210,6 +210,29 @@ class EmptySlackSurface(ValueError):
     pass
 
 
+def loading_home(hierarchy):
+    """Slack's Compose Home can expose navigation while the feed is empty."""
+    nodes = [n for n in walk(hierarchy) if n.get("visible")]
+    if not any(n.get("content-desc") == "Workspace menu" for n in nodes):
+        return False
+    if not any(n.get("selected") is True and any(c.get("text") == "Home"
+               and c.get("visible") for c in walk([n])) for n in nodes):
+        return False
+    for n in nodes:
+        children = n.get("children") or []
+        if n.get("class") != "android.view.View" or len(children) != 2:
+            continue
+        feed, indicator = children
+        if (not feed or not indicator or not feed.get("visible") or not indicator.get("visible")
+                or feed.get("class") != "android.view.View" or feed.get("children")
+                or feed.get("text") or feed.get("content-desc") or feed.get("clickable")):
+            continue
+        if any(c.get("class") == "android.widget.ProgressBar" and c.get("visible")
+               for c in walk([indicator])):
+            return True
+    return False
+
+
 def check_surface(nodes, field="identifier"):
     shells = {"android:id/content", "android:id/navigationBarBackground",
               "com.Slack:id/action_bar_root", "com.Slack:id/container"}
@@ -398,6 +421,11 @@ class Android:
                 }
             nodes = self.view()
             check_surface(nodes)
+            if {"Workspace menu", "Home", "DMs", "Search"} <= {label(n) for n in nodes}:
+                raw = json.loads(self.cli("dump", "ui", "--format", "raw")["rawData"])
+                require(self.foreground() == SLACK)
+                if loading_home(raw["hierarchy"]):
+                    return report | {"reason": "home_loading"}
             return report | {
                 "status": "reachable",
                 "package": SLACK,
@@ -902,6 +930,8 @@ class SelfDM(NativeComposer, Android):
 
     def press_parent(self, u, row):
         if getattr(self, "scan_parent_margin", False):
+            if getattr(self, "scan_peer_parent", False):
+                return self.press_card_menu(row, u, "messages_list")
             body = control(walk([row]), "msg_text")
             return press_for_link(self, control(u, "messages_list"), body, require_margin=True)
         req = getattr(self, "req", {})

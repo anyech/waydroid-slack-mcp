@@ -111,3 +111,42 @@ This is not full coverage, a cursor-chain check, or a content comparison.
 A missing or changed expected identity, mismatched host, mixed thread,
 duplicate or reported gap is not a pass. The original full trace comparison
 still rejects partial scans.
+
+### Check a chain of channel scans
+
+Run `uv run --locked python parity_reads.py --channel-traversal` with
+the same receipts and scans envelope as --known-receipts. Supply linked
+channel batches in call order, newest batch first. Preserve resume_cursor
+and next_cursor verbatim. A first batch starts with null resume_cursor;
+each later one must echo the previous checkpoint. The final batch must
+report channel_beginning and no next cursor. The checker rejects gaps,
+duplicate identities, invalid time indexes and out-of-order batches.
+
+boundary_linked means the supplied observations form a chain back to the
+UI boundary and contain the known receipts. It cannot prove the starting
+viewport was latest, detect omissions inside a viewport, authenticate
+the trace, or establish complete history. Older traces without the
+incoming checkpoint cannot pass this stricter check.
+
+### Check a forward reply chain
+
+Use `uv run --locked python parity_reads.py --thread-traversal` with
+confirmed reply receipts and at least two linked thread scans in call
+order. Request direction=newer, include_parent and include_links. Keep
+the verified parent in the first batch only. The checker verifies the
+parent and reply links, checkpoint handoffs, chronological indexes,
+strictly increasing batch ranges, known receipts, duplicates and gaps.
+thread_linked verifies the supplied span, not the end of the thread.
+
+When reply_coverage is present, --thread-traversal rejects conflicting
+native totals, invalid counts, inconsistent status or more distinct
+returned replies than the observed total with coverage_conflict. Do not
+sum verified counts across calls: the same checkpoint may be observed
+twice and filtering can omit verified rows. Partial chains and older
+traces without counts can still be thread_linked, never proof of a tail.
+
+The first forward thread batch may also stop with reply_count_matched
+and a continuation cursor when positive, consistent native count evidence
+is present. A resumed repeated_view with no emitted page is checked for
+handoff and count conflicts, then reported as no_progress (nonzero exit).
+It is neither a malformed trace nor proof that the last reply was reached.

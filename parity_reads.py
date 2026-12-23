@@ -143,10 +143,125 @@ def receipt_coverage(receipts, scans):
     return "missing" if expected.keys() - seen else "known_once"
 
 
+def channel_traversal(receipts, scans):
+    """Check linked batches down to a native boundary, not server completeness."""
+    return _traversal(receipts, scans, thread=False)
+
+
+def thread_traversal(receipts, scans):
+    """Check forward handoffs from a verified parent; no end-of-thread claim."""
+    return _traversal(receipts, scans, thread=True)
+
+
+def _consistent_reply_counts(scans):
+    # Per-batch verification can include filtered rows and a shared cursor
+    # viewport. Only returned rows have already been deduplicated across calls.
+    totals = set()
+    returned = 0
+    max_verified = 0
+    for batch in scans:
+        count = sum(map(len, batch["pages"]))
+        returned += count
+        if "reply_coverage" not in batch:
+            continue  # Old traces have no native count evidence.
+        info = batch["reply_coverage"]
+        if not isinstance(info, dict) or "visible_total" not in info:
+            return False
+        verified, total = info.get("verified"), info["visible_total"]
+        if type(verified) is not int or verified < count:
+            return False
+        max_verified = max(max_verified, verified)
+        status = "unknown"
+        if total is not None:
+            if type(total) is not int or total < verified:
+                return False
+            totals.add(total)
+            status = "count_matched" if verified == total else "partial"
+        if info.get("status") != status:
+            return False
+    return not totals or (len(totals) == 1 and max(returned, max_verified) <= next(iter(totals)))
+
+
+def _traversal(receipts, scans, *, thread):
+    # A resumed scan can stop before appending its first page. Preserve
+    # the cursor and all other checks, but never pass that as progress.
+    stalled = (thread and isinstance(scans, list) and len(scans) >= 2
+               and isinstance(scans[-1], dict) and scans[-1].get("pages") == []
+               and scans[-1].get("stop") == "repeated_view")
+    if stalled:
+        scans = [*scans[:-1], dict(scans[-1], pages=[[]])]
+    verdict = receipt_coverage(receipts, scans)
+    if verdict != "known_once":
+        return verdict
+    expected = None
+    seen = set()
+    edge = None
+    scope = "thread_viewports" if thread else "channel_viewports"
+    if thread and len(scans) < 2:
+        return "chain"
+    for index, batch in enumerate(scans):
+        if (batch["scope"] != scope or "next_cursor" not in batch
+                or "resume_cursor" not in batch or batch["resume_cursor"] != expected):
+            return "chain"
+        if thread:
+            if batch.get("direction") != "newer":
+                return "chain"
+            if ("parent" in batch) != (index == 0):
+                return "parent"
+        token = batch["next_cursor"]
+        last = index == len(scans) - 1
+        if last and not thread:
+            if token is not None or batch.get("stop") != "channel_beginning":
+                return "chain"
+        elif last and token is None:
+            if batch.get("stop") != "repeated_view":
+                return "chain"
+        else:
+            pattern = r"[0-9a-f]{64}" if thread else r"[0-9a-f]{64}(?:[0-9a-f]{64})?"
+            counted = thread and index == 0 and batch.get("stop") == "reply_count_matched"
+            if counted:
+                info = batch.get("reply_coverage")
+                if (not isinstance(info, dict) or info.get("status") != "count_matched"
+                        or type(info.get("verified")) is not int or info["verified"] < 1):
+                    return "coverage_conflict"
+            if ((batch.get("stop") != "limit" and not counted) or not isinstance(token, str)
+                    or not re.fullmatch(pattern, token) or token in seen
+                    or (expected and len(token) != len(expected))):
+                return "chain"
+            seen.add(token)
+            expected = token
+        rows = sorted((row["ts"], i, j) for i, page in enumerate(batch["pages"])
+                      for j, row in enumerate(page))
+        positions = batch.get("chronological_index")
+        if (positions != [[i, j] for _, i, j in rows]
+                or any(type(v) is not int for pair in positions for v in pair)):
+            return "order"
+        if rows:
+            if edge is not None and (rows[0][0] <= edge if thread else rows[-1][0] >= edge):
+                return "order"
+            edge = rows[-1][0] if thread else rows[0][0]
+    if thread and not _consistent_reply_counts(scans):
+        return "coverage_conflict"
+    if thread:
+        for batch in scans:
+            if "continuation_status" in batch:
+                if (batch["continuation_status"] != "no_progress" or any(batch["pages"])
+                        or batch["stop"] != "repeated_view" or batch["next_cursor"] is not None):
+                    return "chain"
+                stalled = True
+    if stalled:
+        return "no_progress"
+    return "thread_linked" if thread else "boundary_linked"
+
+
 if __name__ == "__main__":
     try:
         data = json.load(sys.stdin)
-        if sys.argv[1:] == ["--known-receipts"]:
+        if sys.argv[1:] == ["--thread-traversal"]:
+            verdict = thread_traversal(data["receipts"], data["scans"])
+        elif sys.argv[1:] == ["--channel-traversal"]:
+            verdict = channel_traversal(data["receipts"], data["scans"])
+        elif sys.argv[1:] == ["--known-receipts"]:
             verdict = receipt_coverage(data["receipts"], data["scans"])
         elif len(sys.argv) == 1:
             verdict = compare(data["reference"], data["candidate"])
@@ -155,4 +270,4 @@ if __name__ == "__main__":
     except (TypeError, ValueError, KeyError):
         sys.exit("invalid_input")
     print(verdict)
-    sys.exit(0 if verdict in ("match", "known_once") else 1)
+    sys.exit(0 if verdict in ("match", "known_once", "boundary_linked", "thread_linked") else 1)

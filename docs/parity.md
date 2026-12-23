@@ -584,3 +584,54 @@ A separate Android stdio check using an unmatched synthetic channel name
 returned suggestions_unverified after clearing the tool's query and
 returning to the same Home workspace. If the field has been replaced,
 the tool must not clear it or navigate away.
+
+### Linked history across mixed attachment posts
+
+A single native Android stdio scan of four screens in the solo test
+channel returned 3, 1, 3 and 1 rows after deduplication. The known PDF,
+Markdown, PNG and paired HTML post receipts each matched once. The
+chronological index restored their expected order; no boundary gap was
+flagged. The stop reason was the page limit, not the beginning of history.
+This checks message identity, not file bytes or full channel coverage.
+
+### Linked channel history through the native beginning marker
+
+From the verified paired-HTML post, four independent Android stdio
+sessions followed viewport checkpoints over 8 + 8 + 8 + 1 screens.
+They returned 12, 2, 1 and 0 new records respectively. All 15 timestamps
+were distinct. Eight known post receipts each matched once, including
+the PDF, Markdown, PNG and paired HTML fixtures. Each batch's time index
+was ordered. No gap was flagged, and the last batch reported
+channel_beginning with no next cursor. The starting post was rechecked
+after restoring the original viewport.
+
+This establishes bounded traversal of one solo channel, not a certified
+inventory. The visible anchor is not an authoritative latest-message
+boundary, and the reference set does not cover every returned record.
+
+### Fresh channel checkpoint-chain acceptance
+
+A separate Android run on 7aebf09 started at the verified paired-file
+post and used four independent local stdio clients (8 + 8 + 8 + 1 pages).
+The first resume_cursor was null. Each of the three subsequent calls
+echoed the preceding next_cursor. The last call stopped at the native
+channel_beginning with a null next_cursor. The channel_traversal check
+returned boundary_linked: 15 distinct timestamps, eight known receipts
+each matched once, ordered chronological indexes and no reported gap.
+In-memory controls on the same trace returned chain for removing the
+second batch and swapping the first two batches, and order for removing
+the first time index. The starting post and empty composer were rechecked
+after restoration. No raw cursor, link or message is included here.
+
+This validates channel checkpoint handoffs, not thread reply traversal,
+an authoritative latest boundary, or absence of within-screen omissions.
+
+### Native forward thread checkpoint acceptance
+
+Two independent Android stdio clients read eight screens each, starting
+at a verified own parent in the solo test channel. The first batch returned
+one reply and the second returned two more. The checker returned
+thread_linked with three distinct reply timestamps, one known HTML reply
+receipt matched exactly once and no gap flag. A changed incoming cursor
+and reversed batch order each returned chain. Both calls stopped at their
+page limit. No terminal reply boundary or multi-member coverage is claimed.

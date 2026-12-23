@@ -34,6 +34,24 @@ class Home(unittest.TestCase):
     def tearDown(self):
         self.d.tap.assert_not_called()
 
+    def test_home_loading_blocks_navigation(self):
+        from unittest.mock import patch
+        from waydroid_slack_mcp import server
+        spinner=node(kind="android.widget.ProgressBar")
+        section=node(children=[node(),node(children=[spinner])])
+        self.d.view=Mock(return_value=self.header)
+        self.d.cli=Mock(return_value={"rawData":json.dumps({"hierarchy":self.header+[section]})})
+        with patch.object(server,"locked"), patch.object(reader,"open_device",return_value=self.d), \
+             patch.dict(server.schemas,{server.QUERY_HINTS:{}}), patch.object(server,"QUERY_HOME","Example"), \
+             patch.dict(server.QUERY_TARGETS,{"channel":"demo"}):
+            result=server.dispatch(server.QUERY_HINTS,{"kind":"channel","from_home":True})
+            self.assertEqual(result,{"status":"unavailable","reason":"home_loading"})
+            with patch.object(server,"QUERY_HOME","Other"):
+                result=server.dispatch(server.QUERY_HINTS,{"kind":"channel","from_home":True})
+                self.assertEqual(result["reason"],"screen_unverified")
+        self.d.view.assert_not_called()
+        self.d.fill.assert_not_called()
+
     def test_private(self):
         visible = row("demo-\u200btest","demo-test, unread, Private")
         clipped = row("hidden","hidden, unread, Private")
@@ -152,3 +170,30 @@ class DirectoryNavigation(unittest.TestCase):
                 if changed:
                     d.hide_keyboard.assert_not_called()
                 d.fill.assert_not_called()
+
+    def test_channel_search_start(self):
+        from unittest.mock import patch
+        for case in ("empty","retained","occupied","workspace"):
+            with self.subTest(case=case):
+                d=Mock()
+                d.size=(780,838)
+                tabs=[node(t,y=740) for t in ("Home","DMs","Search")]
+                d.view.return_value=tabs
+                d.visible.return_value=True
+                d.adb.return_value="mInputShown=false"
+                with patch.object(reader,"_navigation",return_value=([],tabs)) as nav, \
+                     patch.object(reader,"autocomplete_start") as field:
+                    if case=="workspace":
+                        nav.side_effect=ValueError()
+                    elif case=="occupied":
+                        field.side_effect=reader.SearchFieldOccupied()
+                    else:
+                        field.return_value=([],dict(text="demo" if case=="retained" else "",focused=True))
+                    if case in ("workspace","occupied"):
+                        with self.assertRaises(ValueError):
+                            reader.channel_search_from_home(d,"Demo","demo")
+                    else:
+                        reader.channel_search_from_home(d,"Demo","demo")
+                        field.assert_called_once_with(d,focus=True,reuse="demo")
+                    self.assertEqual(d.tap.call_count,0 if case=="workspace" else 1)
+                    d.fill.assert_not_called()

@@ -6,7 +6,7 @@ import re
 import time
 import unicodedata
 
-from .android import check_surface, press_for_link, viewport, SLACK, Channel, chrome, control, label, one, require, walk
+from .android import NoSafeMargin, check_surface, loading_home, press_for_link, viewport, SLACK, Channel, chrome, control, label, one, require, walk
 
 
 def canvas_snapshot(device, *, allow_blank=False):
@@ -282,6 +282,14 @@ def verified_channel_details(device, profile, link, *, discover_host=None, from_
                                                 "displayed_member_count": count, "canvas_tab_state": canvas}
 
 
+class HomeLoading(ValueError):
+    pass
+
+
+class SearchLoading(ValueError):
+    pass
+
+
 class SearchFieldOccupied(ValueError):
     pass
 
@@ -341,14 +349,22 @@ def query_suggestions(device, query, kind, *, focus=False):
 
 
 def autocomplete_start(device, *, focus=False, reuse=None):
-    nodes = device.view()
-    field = control(nodes, "nav_search_text_input")
-    existing = field.get("text")
-    require(isinstance(existing, str))
-    autocomplete_field(device, nodes, existing, retained=focus or bool(existing))
-    if existing and existing != reuse:
-        raise SearchFieldOccupied()
-    return nodes, field
+    placeholders = {"com.Slack:id/skeleton_title", "com.Slack:id/skeleton_image"}
+    for attempt in range(4):
+        if attempt:
+            time.sleep(0.4)
+        nodes = device.view()
+        field = control(nodes, "nav_search_text_input")
+        existing = field.get("text")
+        require(isinstance(existing, str))
+        autocomplete_field(device, nodes, existing, retained=focus or bool(existing))
+        if existing and existing != reuse:
+            raise SearchFieldOccupied()
+        lists = [n for n in nodes if n.get("identifier") == "com.Slack:id/recyclerview"]
+        rows = (one(lists).get("children") or []) if lists else []
+        if not rows or not all(n.get("identifier") in placeholders for n in rows):
+            return nodes, field
+    raise SearchLoading()
 
 
 def autocomplete_field(device, nodes, query, *, retained=False):
@@ -631,19 +647,40 @@ def _navigation(device, selected, workspace=None):
                  and any(c is tab for c in walk([n]) for tab in tabs))
     selected_index = ("Home","DMs","Search").index(selected)
     require([tab for tab in tabs if any(c is tab for c in walk([active]))] == [tabs[selected_index]])
+    if selected == "Home" and loading_home(raw["hierarchy"]):
+        raise HomeLoading()
     return nodes, tabs, top, menu_height, active["rect"]["y"]
+
+
+def _switch_tab(device, tabs, index):
+    target = tabs[index]
+    label_node = one(n for n in device.view() if label(n) == target["text"]
+                     and n.get("rect") == target["rect"] and device.visible(n))
+    require("mInputShown=false" in device.adb("shell", "dumpsys input_method"))
+    device.tap(label_node)
+
+
+def channel_search_from_home(device, workspace, title):
+    require(re.fullmatch(r"[a-z0-9_-]{1,80}", title))
+    _switch_tab(device, _navigation(device, "Home", workspace)[1], 2)
+    nodes, field = autocomplete_start(device, focus=True, reuse=title)
+    # The IME can hide the raw bottom-tab nodes. Never dismiss it over an
+    # unrelated query, and reacquire the field if dismissing changed focus.
+    if "mInputShown=true" in device.adb("shell", "dumpsys input_method"):
+        device.hide_keyboard()
+        nodes, field = autocomplete_start(device, focus=True, reuse=title)
+    _navigation(device, "Search")
+    if not field["text"] and not field.get("focused"):
+        landing = control(nodes, "find_with_header_container")
+        require(device.visible(landing) and control(walk([landing]), "nav_search_text_input") is field)
+        require(field.get("clickable") is True and field.get("enabled", True))
+        device.tap(field)
+        autocomplete_start(device)
 
 
 def query_from_home(device, workspace, query, kind):
     suggestion_reader(query, kind)
-    def switch(tabs, index):
-        target = tabs[index]
-        label_node = one(n for n in device.view() if label(n) == target["text"]
-                         and n.get("rect") == target["rect"] and device.visible(n))
-        require("mInputShown=false" in device.adb("shell", "dumpsys input_method"))
-        device.tap(label_node)
-
-    switch(_navigation(device, "Home", workspace)[1], 2)
+    _switch_tab(device, _navigation(device, "Home", workspace)[1], 2)
     autocomplete_start(device, focus=True)
     try:
         result = query_suggestions(device, query, kind, focus=True)
@@ -654,7 +691,7 @@ def query_from_home(device, workspace, query, kind):
     device.hide_keyboard()
     tabs = _navigation(device, "Search")[1]
     autocomplete_start(device, focus=True)
-    switch(tabs, 0)
+    _switch_tab(device, tabs, 0)
     _navigation(device, "Home", workspace)
     if result is None:
         raise SuggestionsUnverified()
@@ -1124,7 +1161,7 @@ def scan(device, title, limit, query="", author="", thread=False, target=None,
                     require(hashlib.sha256(label(one(bodies)).encode()).hexdigest() == root_pin["sha256"])
         return listing
 
-    totals, verified = set(), set()
+    totals, verified, checkpoint_ids = set(), set(), set()
     adjacent_root = None
     resuming = cursor is not None
 
@@ -1195,6 +1232,8 @@ def scan(device, title, limit, query="", author="", thread=False, target=None,
                     match = re.fullmatch(r"(1 reply|[0-9]{1,9} replies)", label(node))
                     if match:
                         totals.add(int(match[0].split()[0]))
+        if forward and resuming:
+            checkpoint_ids.update(row['ts'] for row in rows)
         resuming = False
         return listing, rows
 
@@ -1230,6 +1269,9 @@ def scan(device, title, limit, query="", author="", thread=False, target=None,
                                    key="ts" if target else None, allow_repeated=allowed is not None or (forward and limit > 8), reverse=forward,
                                    boundary=boundary)
     if target:
+        extra["resume_cursor"] = cursor
+        if thread:
+            extra["direction"] = direction
         # Native timestamps are fixed-width strings. Preserve raw UI order and gaps.
         positions = ([i, j] for i, page_rows in enumerate(pages) for j in range(len(page_rows)))
         extra["chronological_index"] = sorted(positions, key=lambda pos: pages[pos[0]][pos[1]]["ts"])
@@ -1241,6 +1283,9 @@ def scan(device, title, limit, query="", author="", thread=False, target=None,
         elif total is not None:
             status = "count_matched" if len(verified) == total else "partial"
         extra["reply_coverage"] = dict(visible_total=total, verified=len(verified), status=status)
+        if (cursor and stop == "repeated_view" and not extra["gap_detected"]
+                and verified == checkpoint_ids and not any(pages)):
+            extra["continuation_status"] = "no_progress"
     if parent is not None:
         if not (forward and cursor) and matches(parent):
             extra["parent"] = parent
@@ -2434,7 +2479,8 @@ def thread_opener_target(target, profile):
         {"author", "sha256"}, {"author", "sha256", "peer_workspace"}))
     if "peer_workspace" in profile:
         require(isinstance(profile["peer_workspace"], str) and profile["peer_workspace"].strip())
-    require(profile["author"].strip() and re.fullmatch("[0-9a-f]{64}", profile["sha256"]))
+    require(isinstance(profile["author"], str) and profile["author"].strip()
+            and isinstance(profile["sha256"], str) and re.fullmatch("[0-9a-f]{64}", profile["sha256"]))
     return match
 
 
@@ -2447,6 +2493,7 @@ def private_group_header(device, nodes):
 
 def locate_read_only_peer(device, profile):
     """Match one direct row without borrowing a sender identity or opening Reply."""
+    blocked = False
     for nodes, listing in device.anchor_pages(True):
         private_group_header(device, nodes)
         matches = [row["text"] for row in extract(device, listing, "", profile["author"])
@@ -2454,10 +2501,18 @@ def locate_read_only_peer(device, profile):
         if not matches:
             continue
         body = one(matches)
-        require(device.link(body, profile["author"]) == device.req["thread_ts"])
+        try:
+            stamp = device.link(body, profile["author"])
+        except NoSafeMargin:
+            # The geometry guard refused before dispatch. Never retry a gesture.
+            blocked = True
+            continue
+        require(stamp == device.req["thread_ts"])
         device.p["anchor"] = body
         device.by_timestamp = False  # Never fall back to the Reply composer.
         return
+    if blocked:
+        raise NoSafeMargin("message_margin_unavailable")
     raise ValueError("parent_not_visible")
 
 
@@ -2474,6 +2529,7 @@ def open_scan_thread(device, title, target, profile):
     device.empty(nodes)
     device.hide_keyboard()
     device.scan_parent_margin = True
+    device.scan_peer_parent = peer
     if peer:
         private_group_header(device, nodes)
         link = target.rsplit("/", 1)[0]
@@ -2497,7 +2553,9 @@ def open_scan_thread(device, title, target, profile):
         device.reveal_parent(device.view())
 
 
-def read(title, query, *, thread=False, author="", limit=None, target=None, search_profile=None, members_profile=None, opener=None, channel_search=None, **filters):
+def read(title, query, *, thread=False, author="", limit=None, target=None, search_profile=None, members_profile=None, opener=None, channel_search=None, home_workspace=None, **filters):
+    if home_workspace is not None:
+        require(channel_search is not None and isinstance(home_workspace, str) and home_workspace.strip())
     if channel_search is not None:
         require(limit and target and filters.get("cursor") is None)
         require(filters.get("allowed") is None)
@@ -2516,6 +2574,8 @@ def read(title, query, *, thread=False, author="", limit=None, target=None, sear
     if filters.get("file_profile") is not None:
         scan_file_targets(filters["file_profile"], title, target, thread, filters.get("allowed"))
     device = open_device()
+    if home_workspace is not None:
+        channel_search_from_home(device, home_workspace, title)
     if channel_search is not None:
         details = verified_channel_details(device, channel_search, channel_link, from_search=True)
         require(details["channel_link"] == channel_link)

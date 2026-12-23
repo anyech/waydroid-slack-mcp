@@ -138,3 +138,88 @@ class PeerRead(unittest.TestCase):
             reader.open_scan_thread(self.d,"demo",URL,self.profile)
         self.d.tap.assert_not_called()
         self.d.press_parent.assert_not_called()
+
+    def test_blocked_peer_then_verified(self):
+        from waydroid_slack_mcp.android import NoSafeMargin
+        pages=[screen("unrelated"),screen("root"),screen("root")]
+        self.d.anchor_pages.return_value=[(p,p[2]) for p in pages]
+        self.d.link.side_effect=[NoSafeMargin("blocked"),"1700000000.000001"]
+        reader.open_scan_thread(self.d,"demo",URL,self.profile)
+        self.assertEqual(self.d.link.call_count,2)
+        self.assertTrue(all(c.args==("root","Alex") for c in self.d.link.call_args_list))
+        self.d.open_thread.assert_called_once_with(readback=True)
+
+    def test_all_peer_rows_blocked_or_menu_failed(self):
+        from waydroid_slack_mcp.android import NoSafeMargin
+        self.d.anchor_pages.return_value*=2
+        self.d.link.side_effect=NoSafeMargin("blocked")
+        with self.assertRaisesRegex(ValueError,"message_margin_unavailable"):
+            reader.open_scan_thread(self.d,"demo",URL,self.profile)
+        self.assertEqual(self.d.link.call_count,2)
+        self.d.link.reset_mock()
+        self.d.link.side_effect=ValueError("menu")
+        with self.assertRaisesRegex(ValueError,"menu"):
+            reader.open_scan_thread(self.d,"demo",URL,self.profile)
+        self.d.link.assert_called_once()
+        self.d.open_thread.assert_not_called()
+
+    def test_peer_short_card_clock(self):
+        from test_link_press import node
+        d=self.d
+        d.link=Channel.link.__get__(d)
+        d.tap,d.adb=Mock(),Mock()
+        d.copy_timestamp=Mock(return_value="1700000000.000001")
+        clock=dict(node("message_time",188,391,70,23,"11:00"),ref="@e15")
+        header=node("header_container",81,389,182,27,children=[
+            node("name",81,389,97,27,"Alex"),clock])
+        row=node("message_layout",0,384,780,62,children=[
+            node("icon",18,394,45,45),header,node("msg_text",81,416,681,25,"root")])
+        box=node("messages_list",0,95,780,619,children=[row])
+        d.view.return_value=[box]
+        d.anchor_pages.return_value=[([box],box)]
+        reader.open_scan_thread(d,"demo",URL,self.profile)
+        d.tap.assert_called_once_with(clock,True)
+        d.adb.assert_not_called()
+        d.copy_timestamp.assert_called_once_with(False)
+
+    def test_obstruction_reason_at_dispatch(self):
+        from waydroid_slack_mcp.android import NoSafeMargin
+        tool="slack_scan_thread"
+        with patch.dict(server.schemas,{tool:{"type":"object"}}), \
+             patch.object(reader,"read",side_effect=NoSafeMargin("private detail")):
+            result=server.dispatch(tool,dict(pages=1))
+        self.assertEqual(result,dict(status="unavailable",reason="message_margin_unavailable"))
+
+class ThreadDiscovery(unittest.IsolatedAsyncioTestCase):
+    async def test_opener_permissions(self):
+        import json, sys
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+        base = dict(WAYDROID_SLACK_SCAN_THREAD_TITLE="demo",
+                    WAYDROID_SLACK_SCAN_THREAD_LINK_TARGET=URL,
+                    WAYDROID_SLACK_DETAILS_LINK=URL.rsplit("/",1)[0],
+                    WAYDROID_SLACK_DETAILS_PROFILE=json.dumps(dict(channel="demo",workspace="Example")),
+                    WAYDROID_SLACK_NAVIGATE_CHANNEL="1", WAYDROID_SLACK_SCAN_FROM_SEARCH="1",
+                    WAYDROID_SLACK_THREAD_HOME_WORKSPACE="Example",WAYDROID_SLACK_GRANT="")
+        nav={"from_home","from_search","open_from_channel"}
+        for options, expected in ((PROFILE,nav),(PROFILE|{"peer_workspace":"Example"},{"open_from_channel"}),
+                                  (PROFILE|{"peer_workspace":""},set()),({"author":"Alex"},set()),
+                                  (None,set())):
+            with self.subTest(options=options):
+                env=base|dict(WAYDROID_SLACK_THREAD_OPENER=json.dumps(options or PROFILE))
+                if options is None:
+                    env["WAYDROID_SLACK_SCAN_ALLOWLIST"]="{}"
+                params=StdioServerParameters(command=sys.executable,args=["-B","-m","waydroid_slack_mcp"],env=env)
+                async with stdio_client(params) as streams,ClientSession(*streams) as client:
+                    await client.initialize()
+                    tool=next(t for t in (await client.list_tools()).tools if t.name=="slack_scan_thread")
+                    self.assertEqual(nav.intersection(tool.inputSchema["properties"]),expected)
+
+    def test_invalid_configuration_disables_navigation(self):
+        import json
+        valid=json.dumps(PROFILE)
+        duplicate=valid[:-1]+', "author":"Other"}'
+        for value in (duplicate,"null","{",json.dumps(PROFILE|{"author":2}),json.dumps(PROFILE|{"sha256":None})):
+            self.assertIsNone(server.configured_thread_opener(value,URL))
+        self.assertIsNone(server.configured_thread_opener(valid,URL+"?x"))
+        self.assertEqual(server.configured_thread_opener(valid,URL),PROFILE)

@@ -356,3 +356,71 @@ work_email_verified=true, not the address or digest. The tool does
 not search by email or establish a stable Slack user ID. On Android,
 a digest calibrated from the current self profile matched again on
 reopening from Home; a different digest failed on the open profile.
+
+### Start a pinned channel scan at Home
+
+In addition to an enabled fixed-channel from_search scan, set
+WAYDROID_SLACK_SCAN_HOME_WORKSPACE to the exact workspace label on Home.
+It may differ from the workspace display name in WAYDROID_SLACK_DETAILS_PROFILE.
+Call slack_scan_channel with from_home=true, include_links=true and pages.
+Do not combine with from_search or a cursor. This is not enabled for aliases,
+allowlisted scans or thread scans via this channel setting. Navigation may mark messages read and
+overwrites the clipboard. An unrelated search blocks navigation.
+Android acceptance on one solo private channel matched three message links
+and one known post exactly once. The initial position is Slack's restored
+viewport, not necessarily the latest post.
+
+### Start a pinned thread scan at Home
+
+For an existing from_search thread configuration, independently set
+WAYDROID_SLACK_THREAD_HOME_WORKSPACE to the exact Home workspace label.
+The channel scan Home setting does not enable this. Use from_home=true,
+include_links=true, include_parent=true and direction=newer. No cursor,
+from_search or open_from_channel is allowed alongside this entry.
+Only the calibrated own parent in a solo private channel is supported.
+Navigation can mark messages read and overwrite the clipboard.
+A native stdio call read 15 screens, returning three replies bound to
+the configured parent, including one known attachment reply exactly
+once and no gap warning. This is not evidence of universal completeness.
+
+### Obstructed peer thread anchors
+
+For a pinned peer in an already open private group channel, the read-only
+locator filters by visible author and exact body digest before opening a
+message menu. A visible, verified time label beside the author can open
+the menu even on a short row. Without a time label, a pre-gesture margin
+obstruction may be skipped within the existing page budget. If every
+matching candidate is obstructed, expect message_margin_unavailable.
+A failed menu or conflicting permalink stops the scan, not a second
+gesture. The peer path has synthetic coverage, not live group acceptance.
+
+The local thread scanner advertises only the start modes allowed by its
+opener configuration. A peer opener permits open_from_channel but never
+from_search or from_home. A malformed opener (including duplicate JSON
+keys) disables automatic thread entry, not an otherwise configured
+open-screen scan. Inspect the configured target before using that mode.
+
+When the native autocomplete list contains only loading placeholders,
+the adapter checks up to four snapshots before reporting search_loading.
+This is not evidence of an empty directory or a missing channel. An
+unrelated existing query takes priority and is never replaced. On a
+persistent Android placeholder page the guard made no taps or text inputs.
+No channel or thread was reached in that run.
+
+A visible Home toolbar is not enough to establish readiness. If the raw
+Android Home layout contains the empty feed and active progress indicator
+seen on device, health returns unavailable with home_loading. This is a
+snapshot, not a network diagnosis or authorization to restart Slack.
+
+On a linked forward thread continuation, continuation_status=no_progress
+means a repeated viewport yielded neither a new verified timestamp nor a
+newly matching row. This includes long replies that fill the viewport.
+The SDK response keeps stop=repeated_view, next_cursor=null and
+complete=false. Do not infer the end of a thread from this signal.
+An empty filtered result alone is not evidence of a stalled scan.
+
+Home-originated directory, profile and history navigation also check the
+raw feed after verifying the requested workspace and selected Home tab.
+If only the loading indicator and empty feed are present, home_loading
+is returned before tapping Search or the account menu. This does not
+diagnose connectivity or establish whether the requested target exists.

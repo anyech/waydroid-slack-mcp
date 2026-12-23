@@ -286,6 +286,36 @@ class SearchStart(unittest.TestCase):
         self.assertIs(self.scan.call_args.args[0], self.open.return_value)
         self.assertNotIn("channel_search", self.scan.call_args.kwargs)
 
+    def test_home_display_does_not_replace_details_identity(self):
+        self.verify.return_value = {"channel_link": self.link}
+        with patch.object(reader,"channel_search_from_home") as start:
+            self.read(home_workspace="Home label")
+            start.assert_called_once_with(self.open.return_value,"Home label","demo")
+            self.verify.assert_called_once_with(self.open.return_value,self.profile,self.link,from_search=True)
+            self.assertNotIn("home_workspace",self.scan.call_args.kwargs)
+
+    def test_home_thread(self):
+        target=self.link+"/p1700000000000001"
+        opener=dict(author="Me",sha256="a"*64)
+        opts=dict(thread=True,limit=1,target=target,opener=opener,channel_search=self.profile,
+                  home_workspace="Home",include_parent=True,direction="newer")
+        for changed in (dict(cursor="a"*64),dict(opener=opener|{"peer_workspace":"Example"}),
+                        dict(opener=None),dict(allowed={}),dict(direction="older"),dict(include_parent=False)):
+            with self.assertRaises(ValueError):
+                reader.read("demo","",**(opts|changed))
+        self.open.assert_not_called()
+        with patch.object(reader,"channel_search_from_home") as start, patch.object(reader,"open_scan_thread") as locate:
+            self.verify.return_value={"channel_link":self.link+"9"}
+            with self.assertRaises(ValueError):
+                reader.read("demo","",**opts)
+            locate.assert_not_called()
+            self.scan.assert_not_called()
+            self.verify.return_value={"channel_link":self.link}
+            reader.read("demo","",**opts)
+            start.assert_called_with(self.open.return_value,"Home","demo")
+            locate.assert_called_once_with(self.open.return_value,"demo",target,opener)
+            self.assertEqual(self.scan.call_args.kwargs["root_pin"],opener)
+
     def test_thread_search(self):
         target = self.link + "/p1700000000000001"
         opener = dict(author="Me", sha256="a"*64)

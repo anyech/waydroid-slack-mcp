@@ -332,6 +332,35 @@ class FocusSuggestions(unittest.TestCase):
              patch.object(s, "locked"), patch.object(reader, "open_device", return_value=self.d):
             return s.dispatch(s.QUERY_HINTS, {"kind":"user","focus":True})
 
+    def test_loading_never_taps_or_types(self):
+        self.roots[1]["children"] = [n("skeleton_title"), n("skeleton_image")] * 10
+        self.assertEqual(self.dispatch_query(),{"status":"unavailable","reason":"search_loading"})
+        self.d.tap.assert_not_called()
+        self.d.fill.assert_not_called()
+        self.field.update(text="other")
+        self.assertEqual(self.dispatch_query()["reason"],"search_field_occupied")
+
+    def test_refresh_after_loading(self):
+        self.field.update(focused=True)
+        original=self.d.view
+        loading=list(walk([self.roots[0],n("recyclerview",children=[n("skeleton_title")])]))
+        self.d.view=Mock(side_effect=[loading,original()])
+        nodes,_=reader.autocomplete_start(self.d)
+        self.assertIn(self.roots[1],nodes)
+        self.d.fill.assert_not_called()
+        self.d.tap.assert_not_called()
+
+    def test_loading_changed_input(self):
+        from copy import deepcopy
+        self.field.update(focused=True)
+        self.roots[1]["children"]=[n("skeleton_image")]
+        loading=deepcopy(self.d.view())
+        self.field["text"]="other"
+        self.d.view=Mock(side_effect=[loading,self.d.view()])
+        with self.assertRaises(reader.SearchFieldOccupied):
+            reader.autocomplete_start(self.d)
+        self.d.fill.assert_not_called()
+
     def test_existing_query_is_not_an_empty_directory(self):
         self.field.update(text="private input", focused=True)
         self.assertEqual(self.dispatch_query(), {"status":"unavailable","reason":"search_field_occupied"})

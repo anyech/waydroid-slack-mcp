@@ -15,7 +15,9 @@ async def test(root):
         command=sys.executable,
         args=[__file__, root],
         env={"WAYDROID_SLACK_SCAN_CHANNEL_TITLE": "demo",
-             "WAYDROID_SLACK_SCAN_CHANNEL_LINK_TARGET": BASE},
+             "WAYDROID_SLACK_SCAN_CHANNEL_LINK_TARGET": BASE,
+             "WAYDROID_SLACK_SCAN_THREAD_TITLE": "demo",
+             "WAYDROID_SLACK_SCAN_THREAD_LINK_TARGET": BASE+"/p1700000000000001"},
     )
     async with stdio_client(params) as streams, ClientSession(*streams) as client:
         await client.initialize()
@@ -32,9 +34,18 @@ async def test(root):
         second = await call(cursor=first["next_cursor"], **filters)
         assert second["pages"][0][0]["ts"] == "1700000000.000002"
         assert first["chronological_index"] == [] and second["chronological_index"] == [[0, 0]]
+        assert first["resume_cursor"] is None and second["resume_cursor"] == first["next_cursor"]
         assert second["gap_detected"] and not second["complete"]
         stale = await call(cursor=first["next_cursor"], **filters)
         assert stale["reason"] == "stale_cursor"
+        opts = dict(pages=2,include_parent=True,include_links=True,direction="newer")
+        start = (await client.call_tool("slack_scan_thread",opts)).structuredContent
+        assert start["next_cursor"] and start["parent"]["ts"] == "1700000000.000001"
+        opts.update(pages=1,cursor=start["next_cursor"])
+        end = (await client.call_tool("slack_scan_thread",opts)).structuredContent
+        assert end["stop"] == "repeated_view" and end["continuation_status"] == "no_progress"
+        assert end["next_cursor"] is None and not end["complete"]
+        print("stdio: thread continuation no_progress verified")
         print("stdio: time range, empty page continuation, gap and stale cursor verified")
 
 
@@ -65,6 +76,34 @@ if __name__ == "__main__":
                 assert args == ("shell", "input swipe 151 140 151 340 500")
                 Device.stamp -= 1
 
+        class ThreadDevice(Device):
+            at_parent = True
+
+            def view(self):
+                nodes = screen("same",thread=True)
+                row = nodes[1]["children"][0]
+                if ThreadDevice.at_parent:
+                    row["identifier"] = "com.Slack:id/message_details_layout"
+                else:
+                    row["rect"]["height"] = 300
+                return nodes
+
+            def copy_message_url(self, own):
+                if ThreadDevice.at_parent:
+                    return BASE + "/p1700000000000001"
+                return BASE + "/p1700000000000002?thread_ts=1700000000.000001&cid=C12345678"
+
+            def adb(self,*args):
+                if args == ("shell","wm size"):
+                    return "Physical size: 780x838"
+                assert args == ("shell","input swipe 151 340 151 140 500")
+                ThreadDevice.at_parent = False
+
+        original = server.reader.read
+        def routed_read(*args,**opts):
+            server.reader.Channel = ThreadDevice if opts.get("thread") else Device
+            return original(*args,**opts)
+        server.reader.read = routed_read
         server.STATE = Path(sys.argv[1])
         server.reader.Channel = Device
         asyncio.run(server.serve())

@@ -573,8 +573,27 @@ LINK_TARGETS = {
     name: os.environ.get(key.replace("_TITLE", "_LINK_TARGET"), "").strip()
     for name, key in SCANS.items()
 }
+THREAD_HOME_WORKSPACE = os.environ.get("WAYDROID_SLACK_THREAD_HOME_WORKSPACE", "").strip()
+SCAN_HOME_WORKSPACE = os.environ.get("WAYDROID_SLACK_SCAN_HOME_WORKSPACE", "").strip()
 SCAN_FROM_SEARCH = os.environ.get("WAYDROID_SLACK_SCAN_FROM_SEARCH") == "1"
-THREAD_OPENER = os.environ.get("WAYDROID_SLACK_THREAD_OPENER","").strip()
+def configured_thread_opener(raw, target):
+    if not raw or not target:
+        return None
+    def unique(pairs):
+        data = dict(pairs)
+        if len(data) != len(pairs):
+            raise ValueError("duplicate opener key")
+        return data
+    try:
+        opener = json.loads(raw, object_pairs_hook=unique)
+        reader.thread_opener_target(target, opener)
+        return opener
+    except (ValueError, TypeError, AttributeError, RecursionError):
+        return None
+
+
+THREAD_OPENER = configured_thread_opener(
+    os.environ.get("WAYDROID_SLACK_THREAD_OPENER"), LINK_TARGETS["slack_scan_thread"])
 PINNED_ROWS = os.environ.get("WAYDROID_SLACK_SCAN_ALLOWLIST")
 if PINNED_ROWS is not None:
     schemas = {HEALTH: schemas[HEALTH]}
@@ -602,12 +621,16 @@ for tool, title in SCAN_TITLES.items():
             schemas[tool]["properties"].pop("include_reactions")
         if LINK_TARGETS[tool]:
             search_target = (LINK_TARGETS[tool] if tool == "slack_scan_channel"
-                             else LINK_TARGETS[tool].rsplit("/", 1)[0] if THREAD_OPENER else None)
+                             else LINK_TARGETS[tool].rsplit("/", 1)[0]
+                             if THREAD_OPENER and "peer_workspace" not in THREAD_OPENER else None)
             if (PINNED_ROWS is None and SCAN_FROM_SEARCH and DETAILS_LINK
                     and DETAILS_PROFILE and DETAILS_LINK == search_target
                     and DETAILS_SEARCH in ("1", "discover")):
                 schemas[tool]["properties"]["from_search"] = {"type": "boolean"}
                 descriptions[tool] += " from_search=true opens the pinned channel via autocomplete first. Requires links, no cursor. May mark read and overwrites clipboard."
+                if (THREAD_HOME_WORKSPACE if tool == "slack_scan_thread" else SCAN_HOME_WORKSPACE):
+                    schemas[tool]["properties"]["from_home"] = {"type":"boolean"}
+                    descriptions[tool] += " from_home=true starts on the configured workspace Home instead of Search. May mark read."
             file_targets = THREAD_FILE_TARGETS if tool == "slack_scan_thread" else SCAN_FILE_TARGETS or FILE_TARGET
             if file_targets and PINNED_ROWS is None:
                 schemas[tool]["properties"]["include_attachment"] = {"type":"boolean"}
@@ -709,6 +732,7 @@ def read_target(name, args):
     device.wait_clipboard()
     result = reader.scan(device, profile["channel"], args["pages"], target=link,
                          cursor=cursor[64:] if cursor else None)
+    result["resume_cursor"] = cursor
     if result["next_cursor"]:
         result["next_cursor"] = binding + result["next_cursor"]
     return result
@@ -964,21 +988,26 @@ def dispatch(name, args):
                     else:
                         allowed = None
                     filters = {k: args[k] for k in ("oldest", "latest", "inclusive", "cursor", "include_parent", "direction") if k in args}
-                    if args.get("from_search"):
+                    navigate = args.get("from_home") or args.get("from_search")
+                    if args.get("from_home"):
+                        if args.get("from_search"):
+                            return {"status":"unavailable","reason":"invalid_scan_options"}
+                        filters["home_workspace"] = THREAD_HOME_WORKSPACE if name == "slack_scan_thread" else SCAN_HOME_WORKSPACE
+                    if navigate:
                         if not args.get("include_links") or "cursor" in args:
                             return {"status":"unavailable","reason":"invalid_scan_options"}
                         filters["channel_search"] = json.loads(DETAILS_PROFILE)
                         if not isinstance(filters["channel_search"], dict):
                             raise ValueError()
-                    if args.get("open_from_channel") and args.get("from_search"):
+                    if args.get("open_from_channel") and navigate:
                         return {"status":"unavailable","reason":"invalid_scan_options"}
-                    if args.get("open_from_channel") or (name == "slack_scan_thread" and args.get("from_search")):
+                    if args.get("open_from_channel") or (name == "slack_scan_thread" and navigate):
                         if (not args.get("include_links") or not args.get("include_parent")
                                 or args.get("direction") != "newer" or "cursor" in args):
                             return {"status":"unavailable","reason":"invalid_scan_options"}
-                        filters["opener"] = json.loads(THREAD_OPENER)
-                        if not isinstance(filters["opener"], dict):
-                            raise ValueError()
+                        if not THREAD_OPENER or (navigate and "peer_workspace" in THREAD_OPENER):
+                            return {"status":"unavailable","reason":"invalid_scan_options"}
+                        filters["opener"] = dict(THREAD_OPENER)
                     if args.get("include_attachment"):
                         targets = THREAD_FILE_TARGETS if name == "slack_scan_thread" else SCAN_FILE_TARGETS
                         profile = json.loads(targets or FILE_TARGET)
@@ -1006,6 +1035,12 @@ def dispatch(name, args):
                 return reader.read(TITLE, args.get("query", ""))
         except DeviceBusy:
             return {"status": "unavailable", "reason": "device_busy"}
+        except reader.NoSafeMargin:
+            return {"status": "unavailable", "reason": "message_margin_unavailable"}
+        except reader.HomeLoading:
+            return {"status":"unavailable","reason":"home_loading"}
+        except reader.SearchLoading:
+            return {"status":"unavailable","reason":"search_loading"}
         except reader.SearchFieldOccupied:
             return {"status": "unavailable", "reason": "search_field_occupied"}
         except reader.SuggestionsUnverified:
@@ -1195,6 +1230,8 @@ async def check():
             "WAYDROID_SLACK_SEARCH_PROFILE": SEARCH_PROFILE,
             "WAYDROID_SLACK_FILE_COUNT_CHANNEL": FILE_CHANNEL,
             "WAYDROID_SLACK_FILE_RESULTS_CHANNEL": FILE_RESULTS_CHANNEL,
+            "WAYDROID_SLACK_SCAN_HOME_WORKSPACE": SCAN_HOME_WORKSPACE,
+            "WAYDROID_SLACK_THREAD_HOME_WORKSPACE": THREAD_HOME_WORKSPACE,
             "WAYDROID_SLACK_SCAN_FROM_SEARCH": "1" if SCAN_FROM_SEARCH else "",
             "WAYDROID_SLACK_SCAN_FILES": "1" if FILE_SCROLL else "",
             "WAYDROID_SLACK_CANVAS_FROM_CHANNEL": os.environ.get("WAYDROID_SLACK_CANVAS_FROM_CHANNEL", ""),

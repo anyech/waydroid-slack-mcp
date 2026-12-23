@@ -72,3 +72,70 @@ class Coverage(unittest.TestCase):
                       message(1) | {"permalink":BASE.replace("demo.", "other.")+"/p1700000000000001"}):
             with self.subTest(wrong=wrong):
                 self.assertEqual(receipt_coverage(refs, [page | {"parent":wrong}]), "invalid_candidate")
+
+class Traversal(unittest.TestCase):
+    def test_chain_and_time_order(self):
+        from parity_reads import channel_traversal
+        a,b,c,d=map(message,(1,2,3,4))
+        refs=[receipt(a),receipt(d)]
+        def batch(rows,start,end):
+            return scan(*rows)|dict(resume_cursor=start,next_cursor=end,
+                stop="limit" if end else "channel_beginning",
+                chronological_index=[[0,i] for i in range(len(rows))])
+        first=batch([c,d],None,"a"*64)
+        middle=batch([b],"a"*64,"b"*64)
+        last=batch([a],"b"*64,None)
+        self.assertEqual(channel_traversal(refs,[first,middle,last]),"boundary_linked")
+        self.assertEqual(receipt_coverage(refs,[first,last]),"known_once")
+        for batches in ([first,last],[last,first],[first,middle|dict(next_cursor="a"*64),last],
+                        [first,middle,last|dict(stop="limit")],
+                        [first,middle,last|dict(next_cursor="c"*64)]):
+            self.assertEqual(channel_traversal(refs,batches),"chain")
+        self.assertEqual(channel_traversal(refs,[first|dict(chronological_index=[[0,1],[0,0]]),middle,last]),"order")
+        self.assertEqual(channel_traversal(refs,[batch([b,d],None,"a"*64),batch([c],"a"*64,"b"*64),last]),"order")
+        self.assertEqual(channel_traversal(refs,[first,middle|dict(gap_detected=True),last]),"gap")
+        self.assertEqual(channel_traversal(refs,[first,batch([],"a"*64,"b"*64),last]),"boundary_linked")
+        self.assertEqual(channel_traversal(refs,[scan(a,d)]),"chain")
+
+    def test_forward_thread_chain(self):
+        from parity_reads import thread_traversal
+        a,b,c=(message(i,ROOT) for i in (2,3,4))
+        refs=[receipt(a),receipt(c)]
+        def batch(rows,start,end):
+            return scan(*rows,scope="thread_viewports")|dict(resume_cursor=start,next_cursor=end,
+                direction="newer",stop="limit",chronological_index=[[0,i] for i in range(len(rows))])
+        first=batch([a],None,"a"*64)|{"parent":message(1)}
+        middle=batch([b],"a"*64,"b"*64)
+        last=batch([c],"b"*64,"c"*64)
+        def check(*parts):
+            return thread_traversal(refs,list(parts))
+        self.assertEqual(check(first,middle,last),"thread_linked")
+        self.assertEqual(check(first,last),"chain")
+        self.assertEqual(check(first,middle|dict(direction="older"),last),"chain")
+        self.assertEqual(check(first,middle,last|dict(next_cursor="a"*64)),"chain")
+        self.assertEqual(check(first,middle,last|dict(parent=message(1))),"parent")
+        self.assertEqual(check(first,middle,last|dict(parent=message(2))),"parent")
+        self.assertEqual(check(first,middle,last|dict(pages=[[a,c]])),"duplicate")
+        self.assertEqual(check(first,middle,last|dict(chronological_index=[])),"order")
+        self.assertEqual(check(first,middle|dict(pages=[[message(5,ROOT)]]),last),"order")
+        self.assertEqual(check(first,middle|dict(gap_detected=True),last),"gap")
+        self.assertEqual(check(first,middle,last|dict(stop="repeated_view",next_cursor=None)),"thread_linked")
+
+    def test_thread_coverage_conflicts(self):
+        from parity_reads import thread_traversal
+        a,b=message(2,ROOT),message(3,ROOT)
+        first=scan(a,scope="thread_viewports")|dict(parent=message(1),direction="newer",
+            resume_cursor=None,next_cursor="a"*64,stop="limit",chronological_index=[[0,0]])
+        last=scan(b,scope="thread_viewports")|dict(direction="newer",resume_cursor="a"*64,
+            next_cursor="b"*64,stop="limit",chronological_index=[[0,0]])
+        def check(total, second, status="partial", verified=1):
+            return thread_traversal([receipt(a),receipt(b)],[
+                dict(first,reply_coverage=dict(visible_total=total,verified=1,
+                    status="count_matched" if total==1 else "partial")),
+                dict(last,reply_coverage=dict(visible_total=second,verified=verified,status=status))])
+        self.assertEqual(check(3,3),"thread_linked")
+        self.assertEqual(check(2,None,"unknown"),"thread_linked")
+        for args in ((2,3),(1,1,"count_matched"),(2,2,"count_matched"),
+                     (2,None,"inconsistent"),(2,2,"partial",0),(2,True,"count_matched")):
+            with self.subTest(args=args):
+                self.assertEqual(check(*args),"coverage_conflict")
