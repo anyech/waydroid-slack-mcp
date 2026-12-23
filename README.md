@@ -812,7 +812,12 @@ the open pinned editor with the requested text without filling it again.
 It opens a menu and overwrites the Android clipboard. No match is
 `canvas_unknown`, not permission to retry. `canvas_observed` reports
 editor evidence only, not who wrote it or whether Slack persisted it.
-A replay reports the cached observation, not a fresh read. Never use a
+By default a replay reports the cached observation. To inspect the open
+editor again after reopening, add `"fresh":true` to the check only. This
+requires the same original grant and arguments, checks the native link
+and text again, and can overwrite the clipboard. A mismatch returns
+canvas_unknown without removing the prior receipt or enabling another
+write. Editor evidence still does not prove server persistence. Never use a
 new grant to recover a pending operation. Tested with simulated Android
 and independent local MCP processes, not a live replacement.
 

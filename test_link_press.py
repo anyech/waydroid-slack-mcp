@@ -391,3 +391,41 @@ class ShortAttachmentReceipt(unittest.TestCase):
         d.press_parent([listing],row)
         d.tap.assert_called_once_with(clock,True)
         d.adb.assert_not_called()
+
+class FinalCardFrame(unittest.TestCase):
+    def test_unchanged_clock_does_not_authorize_a_different_card(self):
+        from copy import deepcopy
+        for case in ("same","body","author","other_list","duplicate"):
+            with self.subTest(case=case):
+                d=Channel()
+                d.size=(780,838)
+                d.unlocked=Mock()
+                d.foreground=Mock(return_value="com.Slack")
+                d._dispatch_tap=Mock()
+                author=node("name",81,389,97,27,"Me")
+                clock=dict(node("message_time",188,391,70,23,"11:00"),ref="@e15")
+                header=node("header_container",81,389,182,27,children=[author,clock])
+                row=node("message_layout",0,384,780,116,children=[
+                    header,node("msg_text",81,416,681,79,"post")])
+                listing=node("messages_list",0,95,780,619,children=[row])
+                final=deepcopy(listing)
+                if case=="body":
+                    final["children"][0]["children"][1]["text"]="other"
+                if case=="author":
+                    final["children"][0]["children"][0]["children"][0]["text"]="Other"
+                if case=="other_list":
+                    final["identifier"]="com.Slack:id/replies_list"
+                d.view=Mock(return_value=[deepcopy(listing)])
+                elements=[final]
+                if case=="duplicate":
+                    elements.append(node("messages_list",0,95,780,619))
+                d.cli=Mock(return_value={"elements":elements})
+                if case=="same":
+                    d.press_card_menu(row,[listing],"messages_list")
+                    d._dispatch_tap.assert_called_once_with("@e15",True)
+                else:
+                    with self.assertRaises(ValueError):
+                        d.press_card_menu(row,[listing],"messages_list")
+                    d._dispatch_tap.assert_not_called()
+                self.assertIsNone(getattr(d,"_card_menu_listing",None))
+                self.assertEqual(d.cli.call_count,1)

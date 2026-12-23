@@ -12,7 +12,7 @@ CHECK = "slack_check_canvas_text"
 ARGS = {"text":"new", "expected_sha256":"b"*64}
 
 
-async def run(root, write):
+async def run(root, write, *, fresh=False):
     env = {"WAYDROID_SLACK_CANVAS_SHA256":"a"*64,
            "WAYDROID_SLACK_CANVAS_EDIT" if write else "WAYDROID_SLACK_CANVAS_CHECK":"1"}
     params = StdioServerParameters(command=sys.executable,args=[__file__,root],env=env)
@@ -24,7 +24,10 @@ async def run(root, write):
             assert (await client.call_tool(EDIT,ARGS)).isError
             bad=await client.call_tool(CHECK,ARGS | {"text":"different"})
             assert bad.structuredContent["reason"]=="approval_mismatch"
-        return (await client.call_tool(EDIT if write else CHECK,ARGS)).structuredContent
+        if write:
+            assert (await client.call_tool(EDIT,ARGS | {"fresh":True})).isError
+        args = ARGS | {"fresh":True} if fresh else ARGS
+        return (await client.call_tool(EDIT if write else CHECK,args)).structuredContent
 
 
 if __name__=="__main__":
@@ -53,4 +56,6 @@ if __name__=="__main__":
             assert asyncio.run(run(root,False))["evidence"]=="editor_recheck"
             assert asyncio.run(run(root,False))["replayed"]
             assert (Path(root)/"events").read_text()=="fill;read;"
-            print("Canvas: one simulated fill, one inspection, no resubmission")
+            assert asyncio.run(run(root,False,fresh=True))["evidence"]=="editor_recheck"
+            assert (Path(root)/"events").read_text()=="fill;read;read;"
+            print("Canvas: one simulated fill, two inspections, no resubmission")

@@ -529,10 +529,11 @@ if re.fullmatch(r"[0-9a-f]{64}", CANVAS_PIN):
             "text": {"type":"string","minLength":1,"maxLength":5000},
     }, ["expected_sha256","text"])
     if os.environ.get("WAYDROID_SLACK_CANVAS_CHECK") == "1":
-        schemas[CANVAS_CHECK] = canvas_request
+        schemas[CANVAS_CHECK] = schema(
+            dict(canvas_request["properties"], fresh={"type":"boolean"}), canvas_request["required"])
         descriptions[CANVAS_CHECK] = (
             "Check a pending canvas replacement with the original arguments and grant. "
-            "May overwrite clipboard. Never fills text. Editor evidence only; replay returns cached observation."
+            "May overwrite clipboard. Never fills text. Editor evidence only; fresh=true rechecks instead of returning a cached observation."
         )
     if os.environ.get("WAYDROID_SLACK_CANVAS_EDIT") == "1":
         schemas[CANVAS_EDIT] = canvas_request
@@ -803,6 +804,8 @@ def normalize(name, args):
     if name == EDIT and not Draft202012Validator(plain_edit_schema).is_valid(args):
         raise ValueError("invalid_edit")
     if name in (CANVAS_EDIT, CANVAS_CHECK):
+        if name == CANVAS_CHECK:
+            args = {k:v for k,v in args.items() if k != "fresh"}
         return dict(args, canvas_pin=CANVAS_PIN, files=[])
     if name == REACTORS and args["emoji"] in args.get("additional_emojis", []):
         raise ValueError("duplicate_emoji")
@@ -1101,8 +1104,10 @@ def dispatch(name, args):
     if name in (CANVAS_EDIT, CANVAS_CHECK):
         if mode != "canvas" or profile.get("disposable_plain_text") is not True:
             return {"status":failure, "reason":"uncalibrated_target"}
-        action = reconcile if name == CANVAS_CHECK else execute
-        return action(req, grant, OUTBOX, STATE, reader.CanvasEditor())
+        if name == CANVAS_CHECK:
+            return reconcile(req, grant, OUTBOX, STATE, reader.CanvasEditor(),
+                             fresh_canvas=args.get("fresh", False))
+        return execute(req, grant, OUTBOX, STATE, reader.CanvasEditor())
     if "expected_host" in req and (
         not isinstance(profile, dict) or profile.get("host") != req["expected_host"]
     ):

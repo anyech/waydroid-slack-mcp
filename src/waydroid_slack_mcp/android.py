@@ -444,9 +444,14 @@ class Android:
         require(self.foreground() == package)
         ref = n["ref"]
         require(isinstance(ref, str) and ref)
-        nodes = walk(self.cli("dump", "ui")["elements"])
-        current = one(node for node in nodes if node.get("ref") == ref)
+        elements = self.cli("dump", "ui")["elements"]
+        current = one(node for node in walk(elements) if node.get("ref") == ref)
         require(current == n and current.get("enabled", True))
+        listing = getattr(self, "_card_menu_listing", None)
+        if listing is not None:
+            # An unchanged timestamp ref can belong to a different message.
+            frame = control(walk(elements), "messages_list")
+            require(frame == listing and any(child is current for child in walk([frame])))
         require(self.foreground() == package)
         return ref
 
@@ -795,6 +800,13 @@ def png_frame(parts, name):
     return frame
 
 
+def message_cards(listing, text):
+    return [row for row in walk([listing])
+            if row.get("identifier") == "com.Slack:id/message_layout"
+            and any(n.get("identifier") == "com.Slack:id/msg_text" and label(n) == text
+                    for n in walk([row]))]
+
+
 def control(nodes, key):
     return one(n for n in nodes if n.get("identifier") == "com.Slack:id/" + key)
 
@@ -857,7 +869,11 @@ class SelfDM(NativeComposer, Android):
         require(author["rect"]["x"] + author["rect"]["width"] < rect["x"])
         require(rect["y"] + rect["height"] <= body["rect"]["y"])
         require(control(self.view(), "messages_list") == listing)
-        self.tap(clock, True)
+        self._card_menu_listing = listing
+        try:
+            self.tap(clock, True)
+        finally:
+            self._card_menu_listing = None
 
     def press_message(self, node, nodes, list_id):
         self.issue = "message_margin_unavailable"
@@ -883,16 +899,7 @@ class SelfDM(NativeComposer, Android):
 
     def row(self, u, text, author=None, *, probing=False):
         self.header(u)
-        rows = walk([control(u, "messages_list")])
-        row = one(
-            n
-            for n in rows
-            if n.get("identifier") == "com.Slack:id/message_layout"
-            and any(
-                label(x) == text and x.get("identifier") == "com.Slack:id/msg_text"
-                for x in walk([n])
-            )
-        )
+        row = one(message_cards(control(u, "messages_list"), text))
         require(
             self.visible(row)
             or (
@@ -951,8 +958,58 @@ class SelfDM(NativeComposer, Android):
                 return self.press_card_menu(row, u, "messages_list")
         self.press_message(control(walk([row]), "msg_text"), u, "messages_list")
 
+    def missing_display_hint(self, listing):
+        """Classify a unique visible difference; NEVER establish delivery."""
+        self.display_hint = None
+        if self.req.get("ts"):
+            return
+        expected = self.req["text"]
+        variants = {"line_endings": expected.replace("\n", "\r\n")}
+        markup = self.req.get("native")
+        if isinstance(markup, str):
+            parts = parse(markup, self.req.get("bold_headings", False))
+            mentions, links = [], []
+            for kind, title, target in parts:
+                original = (" " if kind == "quote" else "") + title
+                links.append(target if kind == "link" else original)
+                if kind == "mention":
+                    member = self.p.get("members", {}).get(target, {})
+                    if member.get("handle") != title[1:] or not member.get("name"):
+                        return
+                    mentions.append("@" + member["name"])
+                else:
+                    mentions.append(original)
+            variants.update(mention_display="".join(mentions), link_display="".join(links))
+        hints = []
+        for hint, text in variants.items():
+            if text == expected:
+                continue
+            for row in message_cards(listing, text):
+                parts = list(walk([row]))
+                names = [n for n in parts if n.get("identifier") == "com.Slack:id/name"]
+                if (len(names) == 1 and self.visible(names[0])
+                        and label(names[0]) == self.p.get("author")):
+                    hints.append(hint)
+        if len(hints) == 1:
+            self.display_hint = hints[0]
+
     def link(self, text, author=None):
         u = self.view()
+        if getattr(self, "verify_stage", None) == "post_link":
+            # Only reread before the first gesture. Never retry link extraction.
+            for attempt in range(3):
+                self.header(u)
+                self.empty(u)
+                matches = message_cards(control(u, "messages_list"), text)
+                if len(matches) == 1:
+                    break
+                if matches or attempt == 2:
+                    self.verify_stage = "post_ambiguous" if matches else "post_not_visible"
+                    if not matches:
+                        self.missing_display_hint(control(u, "messages_list"))
+                    raise ValueError(self.verify_stage)
+                time.sleep(0.35)
+                u = self.view()
         row = self.row(u, text, author, probing=author is None)
         self.press_parent(u, row)
         ts = self.copy_timestamp(author is None)
@@ -1905,16 +1962,10 @@ class SelfDM(NativeComposer, Android):
                 self.header(u)
             self.empty(u)
             listing = control(u, "replies_list" if thread else "messages_list")
-            matches = [
-                x
-                for x in walk([listing])
-                if x.get("identifier") == "com.Slack:id/message_layout"
-                and any(
-                    y.get("identifier") == "com.Slack:id/msg_text"
-                    and label(y) == self.req["text"]
-                    for y in walk([x])
-                )
-            ]
+            matches = message_cards(listing, self.req["text"])
+            if len(matches) > 1:
+                self.verify_stage = "reply_ambiguous" if thread else "post_ambiguous"
+                raise ValueError(self.verify_stage)
             if matches:
                 row = one(matches)
                 if any(
@@ -1989,17 +2040,20 @@ class SelfDM(NativeComposer, Android):
             self.thread_context(u)
             self.empty(u)
             listing = control(u, "replies_list")
-            if any(
-                n.get("identifier") == "com.Slack:id/msg_text"
-                and label(n) == self.req["text"]
-                for n in walk([listing])
-            ):
+            matches = message_cards(listing, self.req["text"])
+            if len(matches) > 1:
+                self.verify_stage = "reply_ambiguous"
+                raise ValueError(self.verify_stage)
+            if matches:
                 self.verify_stage = "reply_row"
                 try:
                     row = self.delivered(walk([listing]))
                     break
                 except IncompleteAttachmentRow:
                     self.verify_stage = "reply_files"
+            elif attempt == 5:
+                self.verify_stage = "reply_not_visible"
+                self.missing_display_hint(listing)
             require(attempt < 5)
             time.sleep(0.5)
             u = self.view()
@@ -2117,7 +2171,9 @@ class SelfDM(NativeComposer, Android):
             text = self.req["text"] + (" (edited)" if self.req.get("ts") else "")
             if isinstance(self, Channel) and not self.req.get("ts"):
                 self.reveal_long_message(self.view(), False)
+            self.verify_stage = "post_link"
             ts = self.link(text)
+            self.verify_stage = "post_row"
             u = self.view()
             require(not self.field(u)["text"])
             if self.req.get("ts"):
@@ -2127,6 +2183,7 @@ class SelfDM(NativeComposer, Android):
             self.delivered(walk([control(u, "messages_list")]), text, channel_view=u)
             self.receipt = {"message_ts": ts, "permalink": self.observed_url}
         self.cleanup()
+        self.verify_stage = None
         return True
 
 

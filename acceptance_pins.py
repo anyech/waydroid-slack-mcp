@@ -93,6 +93,8 @@ async def run(root):
     for state, tool in ((True,PIN),(False,CHECK)):
         result = await call(state,tool)
         assert result["status"] == "confirmed" and result["replayed"] is True
+        assert result["recorded_evidence"] == ("native_ui_reconcile" if state else "native_ui")
+        assert "evidence" not in result
     assert (root / "reads").read_text() == reads
     assert (root / "clicks").read_text() == "+-"
     assert not (root / "pinned").exists()

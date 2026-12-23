@@ -114,8 +114,24 @@ slack-mcp-session.service and display wayland-mcp. Keep it off for shared
 devices. A changed IP, authentication prompt or failed recovery requires
 operator inspection. Never mint another grant to retry an uncertain send.
 Two directed probes must agree. Fresh boots and unresolved submissions
-prevent rebuilding. The attempt is recorded before stopping the session;
+prevent rebuilding. For each pending record a nonempty matching completion
+is required, not just a file named .done. Missing, linked, unreadable or
+conflicting records block recovery. This does not resolve an uncertain
+channel creation or authorize another attempt. The recovery attempt is
+recorded before stopping the session;
 do not delete the record or change approval IDs to force a second attempt.
+
+**Scope of recovery_pending.** The check is shared across the state
+directory, not scoped to the conversation being sent to. An unresolved
+channel creation can block an unrelated operation that needs automatic
+rebuilding, even after channel_observed. A schedule attempt with no
+confirmed booking banner can have the same effect. Neither observation
+justifies writing a completion marker. Keep all ledger files intact.
+An independently approved operation on an already working transport
+does not need a rebuild and is not blocked by this check. Never use a
+different state directory, another approval or a manual restart to force
+a retry. Record the first result, verify_stage and display_hint when
+available, and inspect the original operation separately.
 
 ### Channel anchors and candidate calibration
 
@@ -424,3 +440,28 @@ raw feed after verifying the requested workspace and selected Home tab.
 If only the loading indicator and empty feed are present, home_loading
 is returned before tapping Search or the account menu. This does not
 diagnose connectivity or establish whether the requested target exists.
+
+During post readback the adapter may re-read the same channel up to
+twice if the exact row disappears before the first link gesture. It
+rechecks the header and empty composer each time. It never retries a
+gesture or a submission. post_not_visible and reply_not_visible mean
+no exact displayed body was available, not proof of non-delivery.
+post_ambiguous and reply_ambiguous indicate multiple matching cards.
+post_link and post_row distinguish link acquisition from later row checks.
+These fixed stage names contain no message text or identifiers.
+
+When an exact post or reply is absent, display_hint may identify one
+same-author candidate matching an alternate rendering: mention_display
+(calibrated names instead of handles), link_display (URLs instead of
+titles), or line_endings (CRLF). The hint is a diagnostic, never proof
+of delivery or of the cause. It does not authorize a retry, bind a
+permalink or change the approved text. No candidate text is returned.
+
+### Historical confirmation source
+
+On replay, a validated message receipt can expose recorded_evidence:
+native_ui for confirmation during submission or native_ui_reconcile for
+a later check. This is the source stored with that receipt, not a fresh
+observation or proof that the original caller received the response.
+Legacy or unrecognized sources are omitted. Keep the original first-call
+status separately; do not count a replay as a new successful send.

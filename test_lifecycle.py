@@ -513,6 +513,35 @@ class Transport(unittest.TestCase):
 
 
 class RecoveryLedger(Fixture):
+    def test_repair_requires_matching_completion(self):
+        self.grant["profile"] = {"repair_session":True}
+        def prepare(*args):
+            self.ui.reserve_repair()
+            self.ui.calls.append("rebuild")
+            return False
+        self.ui.prepare = prepare
+        for case in ("empty","both_empty","mismatch","symlink","stamped","legacy"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                state=Path(tmp)
+                self.ui.calls.clear()
+                expected="a"*64
+                pending=state/"other.pending"
+                done=state/"other.done"
+                pending.write_text({"legacy":expected,"both_empty":""}.get(case,expected+":1700000000123456"))
+                if case=="symlink":
+                    unrelated=state/"unrelated"
+                    unrelated.write_text(expected)
+                    done.symlink_to(unrelated)
+                else:
+                    done.write_text({"empty":"","both_empty":"","mismatch":"b"*64}.get(case,expected))
+                result=execute(self.req,self.grant,self.root,state,self.ui)
+                if case in ("stamped","legacy"):
+                    self.assertEqual(self.ui.calls,["rebuild"])
+                else:
+                    self.assertEqual(result["reason"],"recovery_pending")
+                    self.assertEqual(self.ui.calls,[])
+                    self.assertFalse(list(state.glob("*.repair")))
+
     def test_unresolved_and_repeat(self):
         self.grant["profile"] = {"repair_session": True}
 

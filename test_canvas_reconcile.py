@@ -54,3 +54,22 @@ class CheckCanvas(unittest.TestCase):
             self.assertTrue(reader.CanvasEditor().check_canvas(self.req,{"host":"demo.slack.com"}))
             inspect.assert_called_once_with(device,self.req["canvas_pin"],host="demo.slack.com")
             device.fill.assert_not_called()
+
+    def test_fresh_check_does_not_replay_or_rewrite(self):
+        def fresh():
+            return core.reconcile(self.req,self.grant,self.root,self.root,self.ui,fresh_canvas=True)
+        self.assertEqual(fresh()["reason"],"no_pending_submission")
+        self.pending.write_text(self.fp)
+        self.done.write_text(self.fp)
+        before=self.done.stat().st_mtime_ns
+        self.ui.check_canvas.side_effect=[False,True]
+        self.assertEqual(fresh()["status"],"canvas_unknown")
+        self.assertTrue(self.check()["replayed"])
+        self.assertEqual(fresh(),dict(status="canvas_observed",evidence="editor_recheck"))
+        self.assertEqual(self.done.stat().st_mtime_ns,before)
+        self.assertEqual(self.done.read_text(),self.fp)
+        self.req["canvas_pin"]="b"*64
+        self.assertEqual(fresh()["reason"],"approval_mismatch")
+        self.assertEqual(self.ui.check_canvas.call_count,2)
+        self.ui.prepare.assert_not_called()
+        self.ui.submit.assert_not_called()

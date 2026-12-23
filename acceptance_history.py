@@ -239,6 +239,8 @@ async def run(root, peer=False):
             result = (await client.call_tool(server.SEND, body)).structuredContent
             assert result["status"] == "confirmed", result
             assert result.get("replayed", False) == replay
+            if replay:
+                assert result["recorded_evidence"] == "native_ui" and "evidence" not in result
     assert (root / "taps").read_text() == "1"
     print(
         "history: confirmed, 624 characters, two mentions, one simulated tap across two processes"

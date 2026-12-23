@@ -143,3 +143,117 @@ class Viewport(unittest.TestCase):
             a.reveal_long_message(self.page, False)
         self.assertLessEqual(a.adb.call_count, 14)
         a.tap.assert_not_called()
+
+class ReadbackEvidence(unittest.TestCase):
+    def setUp(self):
+        from waydroid_slack_mcp.android import Channel
+        self.enterContext(patch("time.sleep"))
+        d=self.d=Channel()
+        d.req=dict(text="fixture",files=[])
+        d.p=dict(author="Me",anchor_ts="1700000000.000001")
+        d.started_us=1700000000000001
+        d.header=d.empty=d.thread_context=Mock()
+        d.field=Mock(return_value={"text":""})
+        d.size=(780,838)
+        d.press_parent=Mock()
+        d.copy_timestamp=Mock(return_value="1700000000.000002")
+        d.observed_url="https://demo.slack.com/archives/C12345678/p1700000000000002"
+        d.cleanup=Mock()
+        d.latest_controls=Mock(return_value=[])
+        self.card=n("message_layout",children=[n("name","Me"),n("msg_text","fixture")])
+        self.page=[n("messages_list",children=[self.card])]
+        self.empty=[n("messages_list")]
+
+    def test_refresh_between_visible_and_link(self):
+        d=self.d
+        d.view=Mock(side_effect=[self.page,self.empty,self.page,self.page,self.page])
+        self.assertTrue(d.readback())
+        d.press_parent.assert_called_once()
+        d.copy_timestamp.assert_called_once_with(True)
+
+    def test_absence_and_ambiguity_are_distinct(self):
+        from waydroid_slack_mcp.core import verification_detail
+        for thread in (False,True):
+            for count in (0,2):
+                with self.subTest(thread=thread,count=count):
+                    d=self.d
+                    d.view=Mock(return_value=[n("replies_list" if thread else "messages_list",
+                                               children=[self.card]*count)])
+                    with self.assertRaises(ValueError):
+                        if thread:
+                            d.confirm_reply(d.view())
+                        else:
+                            d.readback()
+                    expected=("reply" if thread else "post")+("_ambiguous" if count else "_not_visible")
+                    self.assertEqual(verification_detail(d),{"verify_stage":expected})
+                    d.press_parent.assert_not_called()
+                    d.copy_timestamp.assert_not_called()
+
+    def test_refresh_does_not_continue_after_context_change(self):
+        d=self.d
+        for attr in ("empty","header"):
+            with self.subTest(attr=attr):
+                d.view=Mock(side_effect=[self.empty,self.page])
+                d.verify_stage="post_link"
+                with patch.object(d,attr,side_effect=[None,ValueError("changed")]):
+                    with self.assertRaisesRegex(ValueError,"changed"):
+                        d.link("fixture")
+                d.press_parent.assert_not_called()
+                d.copy_timestamp.assert_not_called()
+
+    def test_refresh_does_not_retry_menu_failure(self):
+        d=self.d
+        d.view=Mock(side_effect=[self.page,self.empty,self.page])
+        d.copy_timestamp.side_effect=ValueError("menu")
+        with self.assertRaisesRegex(ValueError,"menu"):
+            d.readback()
+        d.press_parent.assert_called_once()
+        d.copy_timestamp.assert_called_once()
+
+    def test_native_display_differences_are_hints_not_receipts(self):
+        from waydroid_slack_mcp.core import verification_detail
+        d=self.d
+        d.p["members"]={"U12345678":{"handle":"alex","name":"Alex Example"}}
+        d.req=dict(text="Hi @alex\nOpen report",files=[],
+                   native="Hi <@U12345678|alex>\nOpen <https://example.org/test|report>")
+        for thread in (True,False):
+            for text,hint in (("Hi @Alex Example\nOpen report","mention_display"),
+                              ("Hi @alex\nOpen https://example.org/test","link_display"),
+                              ("Hi @alex\r\nOpen report","line_endings"),
+                              ("Hi @alex\nOpen other",None)):
+                with self.subTest(thread=thread,hint=hint):
+                    self.card["children"][1]["text"]=text
+                    d.view=Mock(return_value=[n("replies_list" if thread else "messages_list",children=[self.card])])
+                    with self.assertRaises(ValueError):
+                        if thread:
+                            d.confirm_reply(d.view())
+                        else:
+                            d.readback()
+                    expected={"verify_stage":("reply" if thread else "post")+"_not_visible"}
+                    if hint:
+                        expected["display_hint"]=hint
+                    self.assertEqual(verification_detail(d),expected)
+                    self.assertIsNone(getattr(d,"receipt",None))
+                    d.press_parent.assert_not_called()
+                    d.copy_timestamp.assert_not_called()
+
+    def test_hint_requires_one_matching_author(self):
+        from waydroid_slack_mcp.core import verification_detail
+        d=self.d
+        d.req=dict(text="Hi\nthere",files=[])
+        self.card["children"][1]["text"]="Hi\r\nthere"
+        for author,count in (("Me",2),("Other",1)):
+            self.card["children"][0]["text"]=author
+            d.view=Mock(return_value=[n("replies_list",children=[self.card]*count)])
+            with self.assertRaises(ValueError):
+                d.confirm_reply(d.view())
+            self.assertEqual(verification_detail(d),{"verify_stage":"reply_not_visible"})
+
+    def test_hint_is_allowlisted_and_only_for_absence(self):
+        from waydroid_slack_mcp.core import verification_detail
+        self.d.verify_stage="post_not_visible"
+        self.d.display_hint="private fixture"
+        self.assertEqual(verification_detail(self.d),{"verify_stage":"post_not_visible"})
+        self.d.display_hint="link_display"
+        self.d.verify_stage="reply_link"
+        self.assertEqual(verification_detail(self.d),{"verify_stage":"reply_link"})

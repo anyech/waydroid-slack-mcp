@@ -635,3 +635,22 @@ thread_linked with three distinct reply timestamps, one known HTML reply
 receipt matched exactly once and no gap flag. A changed incoming cursor
 and reversed batch order each returned chain. Both calls stopped at their
 page limit. No terminal reply boundary or multi-member coverage is claimed.
+
+### Forward thread stall after matching the native count
+
+On a solo Android test thread, four further forward swipes at the last
+known HTML reply produced identical visible row layouts and labels. The
+raw replies list exposed no directional scroll state, range or explicit
+end marker. A separate linked scan from the verified parent returned
+three distinct timestamps in 15 screens, matching the displayed count.
+The known HTML reply occurred once. A fresh stdio client echoed that cursor
+and requested one more screen. It reverified two overlapping rows, added
+none, and returned repeated_view, continuation_status=no_progress and no
+next cursor. The offline chain checker also returned no_progress, not
+success. Neither batch flagged a gap; both retained complete=false.
+This verifies the stall signal, not the absence of additional replies.
+
+A further live visit after an Android Slack client restart matched the
+previously stored Canvas fingerprint, but returned canvas_text_not_exposed
+again. No overwrite was attempted. A separate offline stdio replay tested
+fresh=true on slack_check_canvas_text, not a live persistence observation.

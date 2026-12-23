@@ -248,3 +248,42 @@ class Reconcile(Fixture):
         (self.root / "a.html").unlink()
         self.assertEqual(reason(), "attachment_unavailable")
         self.assertFalse(self.ui.calls)
+
+class ReceiptSource(Fixture):
+    def test_replay_distinguishes_direct_and_reconciled(self):
+        for direct in (False, True):
+            with self.subTest(direct=direct), tempfile.TemporaryDirectory() as tmp:
+                state=Path(tmp)
+                ui=Fake()
+                ui.receipt=dict(message_ts="1700000001.000001",
+                    permalink="https://demo.slack.com/archives/C12345678/p1700000001000001?thread_ts=1700000000.123456&cid=C12345678")
+                ui.verify=lambda:direct
+                args=(self.req,self.grant,self.root,state)
+                first=execute(*args,ui)
+                if not direct:
+                    self.assertEqual(first["status"],"unknown")
+                    first=reconcile(*args,ui)
+                self.assertEqual(first["status"],"confirmed")
+                self.assertNotIn("recorded_evidence",first)
+                self.assertEqual(ui.calls.count("tap"),1)
+                fresh=Fake()
+                for action in (execute,reconcile):
+                    out=action(*args,fresh)
+                    self.assertTrue(out["replayed"])
+                    self.assertEqual(out["recorded_evidence"],"native_ui" if direct else "native_ui_reconcile")
+                    self.assertNotIn("evidence",out)
+                self.assertFalse(fresh.calls)
+
+    def test_no_untrusted_source_echo(self):
+        import json
+        self.ui.receipt=dict(message_ts="1700000001.000001",
+            permalink="https://demo.slack.com/archives/C12345678/p1700000001000001?thread_ts=1700000000.123456&cid=C12345678")
+        self.assertEqual(self.call(),"confirmed")
+        path,=self.root.glob("*.receipt")
+        original=json.loads(path.read_text())
+        for source in (None, "private fixture", ["native_ui"]):
+            path.write_text(json.dumps(dict(original,evidence=source)))
+            result=execute(self.req,self.grant,self.root,self.root,Fake())
+            self.assertTrue(result["replayed"])
+            self.assertNotIn("recorded_evidence",result)
+            self.assertNotIn("private fixture",str(result))

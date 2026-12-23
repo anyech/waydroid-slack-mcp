@@ -111,6 +111,20 @@ def durable(path, value):
         os.close(fd)
 
 
+def matching_completion(pending):
+    """An empty or unrelated completion must not authorize session recovery."""
+    done = pending.with_suffix(".done")
+    try:
+        if any(not stat.S_ISREG(path.lstat().st_mode) for path in (pending, done)):
+            return False
+        fingerprint, separator, stamp = pending.read_text().partition(":")
+        if separator and not re.fullmatch(r"[1-9][0-9]{15}", stamp):
+            return False
+        return bool(fingerprint.strip()) and done.read_text() == fingerprint
+    except (OSError, UnicodeError):
+        return False
+
+
 def check_expiry(grant):
     if "expires_at" in grant:
         end = grant["expires_at"]
@@ -152,6 +166,10 @@ def confirmed(done, fingerprint, req, profile, ui=None, source=None):
             return conflict
     if ui is None:
         result["replayed"] = True
+        # Preserve provenance without implying a live check or inferring the
+        # initial transport outcome from a later observation.
+        if saved and saved.get("evidence") in ("native_ui", "native_ui_reconcile"):
+            result["recorded_evidence"] = saved["evidence"]
         observed = saved
     else:
         result["evidence"] = source
@@ -179,9 +197,15 @@ def confirmed(done, fingerprint, req, profile, ui=None, source=None):
 def verification_detail(ui):
     stage = getattr(ui, "verify_stage", None)
     if type(stage) is str and stage in (
+        "post_link", "post_row", "post_ambiguous", "post_not_visible",
+        "reply_ambiguous", "reply_not_visible",
         "reopen", "parent_lookup", "thread_open", "reply_search", "reply_row",
         "reply_files", "reply_link", "cleanup", "broadcast_copy", "message_menu_opened_profile",
     ):
+        hint = getattr(ui, "display_hint", None)
+        if (stage in ("post_not_visible", "reply_not_visible") and type(hint) is str
+                and hint in ("mention_display", "link_display", "line_endings")):
+            return {"verify_stage": stage, "display_hint": hint}
         return {"verify_stage": stage}
     return {}
 
@@ -259,7 +283,7 @@ def execute(req, grant, root, state, ui):
             def reserve_repair():
                 ui.issue = "recovery_pending"
                 if any(
-                    not p.with_suffix(".done").exists() for p in state.glob("*.pending")
+                    not matching_completion(p) for p in state.glob("*.pending")
                 ):
                     raise ValueError()
                 ui.issue = "approval_expired"
@@ -351,7 +375,7 @@ def execute(req, grant, root, state, ui):
     return {"status": "unknown", "reason": "reconcile_before_retry"} | verification_detail(ui)
 
 
-def reconcile(req, grant, root, state, ui):
+def reconcile(req, grant, root, state, ui, *, fresh_canvas=False):
     """Read back one already-pending submission; never prepares or submits."""
 
     def reject(reason):
@@ -385,13 +409,16 @@ def reconcile(req, grant, root, state, ui):
             if pending.read_text().partition(":")[0] != fingerprint:
                 return reject("grant_id_conflict")
             if canvas:
-                if done.exists():
+                recorded = done.exists()
+                if recorded:
                     if done.read_text() != fingerprint:
                         return unknown
-                    return {"status":"canvas_observed","replayed":True}
+                    if not fresh_canvas:
+                        return {"status":"canvas_observed","replayed":True}
                 if ui.check_canvas(req, grant["profile"]) is not True:
                     return unknown
-                durable(done, fingerprint)
+                if not recorded:
+                    durable(done, fingerprint)
                 return {"status":"canvas_observed","evidence":"editor_recheck"}
             if "post_at" in req:
                 # .done means booked, never delivered. Only the separate receipt
