@@ -68,3 +68,9 @@ class FilePreview(unittest.TestCase):
         self.ui.view = Mock(side_effect=[self.results,loading,self.preview,self.results])
         self.assertEqual(self.read()["text"],"alpha\nbeta\n")
         self.ui.tap.assert_called_once()
+
+    def test_full_file_date(self,sleep):
+        self.row["text"]="File, note.txt, Alex, Dec 21, 2026"
+        result=self.read()
+        self.assertEqual(result["displayed_date"],"Dec 21, 2026")
+        self.ui.tap.assert_called_once_with(self.row)

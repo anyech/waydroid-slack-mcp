@@ -21,8 +21,9 @@ from mcp.server.stdio import stdio_server
 from . import reader
 from .pins import PinChannel
 from .android import EmptySlackSurface, DEFAULT_CLI, Android, Channel, SelfDM
-from .core import DeviceBusy, attachments, digest, execute, locked, message_reference, reconcile
+from .core import inspect_channel_attempt, create_channel_once, DeviceBusy, attachments, digest, execute, locked, message_reference, reconcile
 from .native_format import parse
+from . import mutation
 from .runtime_support import doctor, units
 
 
@@ -30,7 +31,7 @@ def source_version():
     """Process-start source snapshot, independent of Git, profiles and state."""
     digest = hashlib.sha256()
     try:
-        for name in "android core native_format runtime_support server pins reader scheduling todos".split():
+        for name in "android core mutation native_format runtime_support server pins reader scheduling todos".split():
             data = Path(__file__).with_name(name + ".py").read_bytes()
             digest.update(hashlib.sha256(data).digest())
     except OSError:
@@ -130,11 +131,53 @@ schemas[CHECK] = schema(
 )
 descriptions = {
     HEALTH: "Inspect device availability; not proof of identity or sign-in.",
-    SEND: "Send once with operator approval. Optional native mentions, links and up to four files. Never repeat unknown submissions.",
+    SEND: "Send once with operator approval. Optional native mentions, links, plain-text quote lines (> followed by a space) and up to four files. Never repeat unknown submissions.",
     CHECK: "Verify a previous request without submitting. May navigate and overwrite the clipboard.",
     EDIT: "Edit an approved own text post by timestamp or edit_permalink. Never retry unknown outcomes.",
     REACT: "Experimental: add an approved calibrated reaction once.",
 }
+
+CREATE_CHANNEL = "slack_create_channel"
+CREATE_ENABLED = os.getenv("WAYDROID_SLACK_CREATE_CHANNEL") == "1"
+CHECK_CHANNEL = "slack_check_channel_creation"
+CREATE_CHANNEL_HOST = os.getenv("WAYDROID_SLACK_CREATE_CHANNEL_HOST", "").strip()
+CHECK_CHANNEL_HOST = os.getenv("WAYDROID_SLACK_CHECK_CHANNEL_HOST", "").strip()
+channel_request = schema({
+        "workspace":{"type":"string","minLength":1},
+        "name":{"type":"string","minLength":1,"maxLength":80},
+        "is_private":{"type":"boolean"},
+    }, ["workspace","name","is_private"])
+if CHECK_CHANNEL_HOST:
+    schemas[CHECK_CHANNEL] = channel_request
+    descriptions[CHECK_CHANNEL] = (
+        "Inspect an opened channel against the original pending creation request. "
+        "Copies links; can verify private markers, not creation or public status. Never creates or retries.")
+if CREATE_ENABLED:
+    schemas[CREATE_CHANNEL] = channel_request
+    descriptions[CREATE_CHANNEL] = (
+        "Attempt channel creation once from the selected workspace, with separate approval. "
+        "May select Private for a private request. Never switches to Public or invites users. Inspect unknown results; do not retry.")
+
+MUTATIONS = os.getenv("WAYDROID_SLACK_MUTATIONS") == "1"
+plain_edit_schema = schemas[EDIT]
+if MUTATIONS:
+    schemas[EDIT] = schema(dict(plain_edit_schema["properties"]), ["channel_id"])
+    target = {"channel_id":common["channel_id"], "ts":TS, "thread_ts":TS,
+              "expected_text":common["message"],
+              "attachment_names":{"type":"array","maxItems":4,"uniqueItems":True,
+                  "items":{"type":"string","pattern":mutation.FILE}}}
+    required = ["channel_id","ts","expected_text","attachment_names"]
+    changes = {"type":"array","minItems":1,"maxItems":20,
+               "items":schema({"old":common["message"],"new":common["message"]},["old","new"])}
+    patch_schema = schema(dict(target,replacements=changes),required+["replacements"])
+    schemas[EDIT]["properties"].update(patch_schema["properties"])
+    schemas[EDIT]["required"] = ["channel_id"]
+    schemas[mutation.DELETE] = schema(dict(target,delete_filename={"type":"string"},
+        delete_file_id={"type":"string","pattern":"^F[A-Z0-9]{7,}$"},
+        delete_slack_file={"type":"boolean","const":True}),required+["delete_filename","delete_slack_file"])
+    schemas[CHECK]["properties"].update(schemas[mutation.DELETE]["properties"], replacements=changes)
+    descriptions[EDIT] += " Or patch unique ASCII spans in a visible own channel post or reply using expected_text and attachment_names."
+    descriptions[mutation.DELETE] = "Permanently delete an approved Slack file, potentially affecting all references. Optional delete_file_id checks the copied native link. Never retry unknown results."
 
 READ = "slack_read_visible"
 SEARCH = "slack_search_visible"
@@ -257,20 +300,25 @@ if SUGGESTION_HANDLE:
 
 QUERY_HINTS = "slack_query_suggestions"
 PEOPLE_PREFIX = os.environ.get("WAYDROID_SLACK_PEOPLE_PREFIX", "").strip()
+FULL_NAME = os.environ.get("WAYDROID_SLACK_FULL_NAME", "")
 NAME_PREFIX = os.environ.get("WAYDROID_SLACK_NAME_PREFIX", "").strip()
 QUERY_TARGETS = {"channel": CHANNEL_PREFIX, "user": SUGGESTION_HANDLE,
-                 "people": PEOPLE_PREFIX, "name": NAME_PREFIX}
+                 "people": PEOPLE_PREFIX, "name": NAME_PREFIX, "full_name": FULL_NAME}
 QUERY_KINDS = [k for k, v in QUERY_TARGETS.items() if v]
 QUERY_ENABLED = os.environ.get("WAYDROID_SLACK_QUERY_SUGGESTIONS") == "1"
+QUERY_HOME = os.environ.get("WAYDROID_SLACK_QUERY_HOME_WORKSPACE","").strip()
 QUERY_FOCUS = os.environ.get("WAYDROID_SLACK_FOCUS_SEARCH") == "1"
 if QUERY_ENABLED and QUERY_KINDS:
     schemas[QUERY_HINTS] = schema({"kind": {"type": "string", "enum": QUERY_KINDS}}, ["kind"])
     descriptions[QUERY_HINTS] = (
-        "Type the configured handle, name token, people prefix or channel prefix in an empty focused Slack search box, "
+        "Type the configured handle, full name, name token, people prefix or channel prefix in an empty focused Slack search box, "
         "read visible suggestions, then clear the same query. May affect search history. "
         "No submission or selection. Partial, untrusted; not identity proof."
     )
 
+    if QUERY_HOME:
+        schemas[QUERY_HINTS]["properties"]["from_home"] = {"type":"boolean"}
+        descriptions[QUERY_HINTS] += " from_home=true opens Search on the configured Home workspace and returns after a verified query."
     if QUERY_FOCUS:
         schemas[QUERY_HINTS]["properties"]["focus"] = {"type": "boolean"}
         descriptions[QUERY_HINTS] += " focus=true may tap an empty Search landing field once."
@@ -294,6 +342,14 @@ if EMOJI_ENABLED:
         schemas[EMOJI_DIRECTORY]["properties"]["expand"] = {"type": "boolean"}
         descriptions[EMOJI_DIRECTORY] += " expand=true may expand the sheet and leave it open."
 
+TODO_SUMMARY = "slack_read_todo_summary"
+TODO_ENABLED = os.environ.get("WAYDROID_SLACK_TODO_SUMMARY") == "1"
+if TODO_ENABLED:
+    schemas[TODO_SUMMARY] = schema({}, [])
+    descriptions[TODO_SUMMARY] = (
+        "Read the Added by you tab count and visible file card count on the open To-dos screen. "
+        "No task content, scrolling, clicks or completeness guarantee.")
+
 HOME_CHANNELS = "slack_list_visible_home_channels"
 HOME_WORKSPACE = os.environ.get("WAYDROID_SLACK_HOME_WORKSPACE", "").strip()
 HOME_SCROLL = os.environ.get("WAYDROID_SLACK_SCAN_HOME") == "1"
@@ -309,6 +365,8 @@ if HOME_WORKSPACE:
         descriptions[HOME_CHANNELS] += " pages>1 scrolls Home; overlapping names are retained."
 
 PROFILE = "slack_read_visible_profile"
+PROFILE_EMAIL_PIN = os.environ.get("WAYDROID_SLACK_PROFILE_EMAIL_SHA256")
+PROFILE_HOME = os.environ.get("WAYDROID_SLACK_PROFILE_HOME", "").strip()
 PROFILE_NAME = os.environ.get("WAYDROID_SLACK_PROFILE_NAME", "").strip()
 if PROFILE_NAME:
     schemas[PROFILE] = schema({}, [])
@@ -316,6 +374,12 @@ if PROFILE_NAME:
         "Read name, visible title and presence from an already open English Profile header. "
         "Untrusted, partial; display name only, not proof of user ID or workspace."
     )
+
+    if PROFILE_EMAIL_PIN is not None:
+        descriptions[PROFILE] += " Requires exact configured Work email digest. May scroll on Home navigation. Never returns the address."
+    if PROFILE_HOME:
+        schemas[PROFILE]["properties"]["from_home"] = {"type":"boolean"}
+        descriptions[PROFILE] += " from_home=true opens the configured own profile and returns to Home on success."
 
 DETAILS = "slack_read_channel_details"
 DETAILS_PROFILE = os.environ.get("WAYDROID_SLACK_DETAILS_PROFILE", "").strip()
@@ -392,12 +456,23 @@ if SEARCH_PROFILE:
 
 
     if SEARCH_LINK:
+        schemas[WORKSPACE_SEARCH]["properties"]["known_message"] = schema({
+            "permalink": {"type":"string", "maxLength":512},
+            "body_sha256": {"type":"string", "pattern":"^[a-f0-9]{64}$"},
+        }, ["permalink", "body_sha256"])
         schemas[WORKSPACE_SEARCH]["properties"]["resolve_index"] = {"type":"integer","minimum":0}
         descriptions[WORKSPACE_SEARCH] += (
             " resolve_index opens one zero-based visible channel result, copies its message link "
-            "over the clipboard and returns to results. Incompatible with pages."
+            "over the clipboard and returns to results. Incompatible with pages. "
+            "Optional known_message requires an exact prior permalink and SHA-256 of the original displayed body for day-relative clocks."
         )
     if SEARCH_SCROLL and SEARCH_LINK:
+        schemas[WORKSPACE_SEARCH]["properties"]["known_messages"] = {
+            "type":"array","minItems":1,"maxItems":100,
+            "items":schemas[WORKSPACE_SEARCH]["properties"]["known_message"]}
+        descriptions[WORKSPACE_SEARCH] += (
+            " Optional known_messages pins prior links and full body digests for linked scans only. "
+            "Keep the same set on continuation; unpinned relative clocks fail verification.")
         schemas[WORKSPACE_SEARCH]["properties"]["cursor"] = {"type":"string","pattern":"^[a-f0-9]{64}([a-f0-9]{64})?$"}
         schemas[WORKSPACE_SEARCH]["properties"]["include_links"] = {"type":"boolean"}
         descriptions[WORKSPACE_SEARCH] += (
@@ -468,11 +543,13 @@ if re.fullmatch(r"[0-9a-f]{64}", CANVAS_PIN):
         )
 
 FILE_IDENTITY = "slack_get_file_identity"
+THREAD_FILE_TARGETS = os.environ.get("WAYDROID_SLACK_THREAD_FILE_TARGETS", "").strip()
+SCAN_FILE_TARGETS = os.environ.get("WAYDROID_SLACK_SCAN_FILE_TARGETS", "").strip()
 FILE_TARGET = os.environ.get("WAYDROID_SLACK_FILE_TARGET", "").strip()
 if FILE_TARGET:
     schemas[FILE_IDENTITY] = schema({}, [])
     descriptions[FILE_IDENTITY] = (
-        "Verify the configured visible TXT post and return its native file ID and link. "
+        "Verify a configured TXT snippet or named HTML, MD, PDF or PNG post or reply card and return its native file ID and link. "
         "With operator-pinned file_text_id also returns untrusted visible text only. "
         "Optional file_todo_id reports the observed file menu action without toggling it. "
         "Long presses and overwrites the Android clipboard. Does not download or share."
@@ -531,9 +608,10 @@ for tool, title in SCAN_TITLES.items():
                     and DETAILS_SEARCH in ("1", "discover")):
                 schemas[tool]["properties"]["from_search"] = {"type": "boolean"}
                 descriptions[tool] += " from_search=true opens the pinned channel via autocomplete first. Requires links, no cursor. May mark read and overwrites clipboard."
-            if tool == "slack_scan_channel" and FILE_TARGET and PINNED_ROWS is None:
+            file_targets = THREAD_FILE_TARGETS if tool == "slack_scan_thread" else SCAN_FILE_TARGETS or FILE_TARGET
+            if file_targets and PINNED_ROWS is None:
                 schemas[tool]["properties"]["include_attachment"] = {"type":"boolean"}
-                descriptions[tool] += " With links, include_attachment verifies the configured TXT post and copies its file link; returns filename and ID only."
+                descriptions[tool] += " With links, include_attachment verifies the configured attachment posts and copies their file links; returns filename and ID only."
             if tool == "slack_scan_thread" and PINNED_ROWS is None:
                 if THREAD_OPENER:
                     schemas[tool]["properties"]["open_from_channel"] = {"type":"boolean"}
@@ -663,8 +741,8 @@ async def tools():
             description=descriptions[k],
             inputSchema=v,
             annotations=types.ToolAnnotations(
-                readOnlyHint=(k == HOME_CHANNELS and not HOME_SCROLL) or k in (HEALTH, READ, SEARCH, THREAD, MEMBERS, PROFILE, CHANNEL_HINTS, SUGGESTION, FILE_COUNT, PREVIEW) or (k == EMOJI_DIRECTORY and not (EMOJI_EXPAND or EMOJI_SCROLL)) or (k == FILE_RESULTS and not FILE_SCROLL) or (k == DETAILS and not (DETAILS_LINK or DISCOVER_HOST or TARGETS)),
-                destructiveHint=k in (EDIT, PIN, CANVAS_EDIT),
+                readOnlyHint=(k == PROFILE and not PROFILE_HOME) or (k == HOME_CHANNELS and not HOME_SCROLL) or k in (HEALTH, READ, SEARCH, THREAD, MEMBERS, TODO_SUMMARY, CHANNEL_HINTS, SUGGESTION, FILE_COUNT, PREVIEW) or (k == EMOJI_DIRECTORY and not (EMOJI_EXPAND or EMOJI_SCROLL)) or (k == FILE_RESULTS and not FILE_SCROLL) or (k == DETAILS and not (DETAILS_LINK or DISCOVER_HOST or TARGETS)),
+                destructiveHint=k in (CREATE_CHANNEL, EDIT, PIN, CANVAS_EDIT, mutation.DELETE),
                 idempotentHint=k in (HEALTH, PREVIEW),
                 openWorldHint=k not in (HEALTH, PREVIEW),
             ),
@@ -674,6 +752,20 @@ async def tools():
 
 
 def normalize(name, args):
+    if name in (CREATE_CHANNEL, CHECK_CHANNEL):
+        if name not in schemas or PINNED_ROWS is not None:
+            raise ValueError("disabled")
+        host = CREATE_CHANNEL_HOST if name == CREATE_CHANNEL else CHECK_CHANNEL_HOST
+        if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.enterprise)?\.slack\.com", host):
+            raise ValueError("invalid_workspace_host")
+        return dict(validate_channel(args), operation="create_channel", files=[], workspace_host=host)
+    if MUTATIONS and PINNED_ROWS is None and isinstance(args, dict) and ("replacements" in args or name == mutation.DELETE
+            or (name == CHECK and "delete_filename" in args)):
+        op = (mutation.DELETE if "delete_filename" in args else EDIT)
+        spec = schemas[mutation.DELETE] if op == mutation.DELETE else patch_schema
+        if name not in (op, CHECK) or not Draft202012Validator(spec).is_valid(args):
+            raise ValueError("invalid_mutation")
+        return mutation.normalize(args)
     if name == CHECK and isinstance(args, dict):
         name = (
             PIN if "pinned" in args else SCHEDULE if "post_at" in args else REACT
@@ -684,6 +776,8 @@ def normalize(name, args):
         )
     if name not in schemas or not Draft202012Validator(schemas[name]).is_valid(args):
         raise ValueError("unsupported")
+    if name == EDIT and not Draft202012Validator(plain_edit_schema).is_valid(args):
+        raise ValueError("invalid_edit")
     if name in (CANVAS_EDIT, CANVAS_CHECK):
         return dict(args, canvas_pin=CANVAS_PIN, files=[])
     if name == REACTORS and args["emoji"] in args.get("additional_emojis", []):
@@ -752,7 +846,7 @@ def load_grant():
 def dispatch(name, args):
     if PINNED_ROWS is not None and name != HEALTH and name not in SCANS:
         return {"status": "unavailable", "reason": "scan_only"}
-    failure = "reconcile_unavailable" if name in (CHECK, DRAFT_CHECK, CANVAS_CHECK) else "not_submitted"
+    failure = "reconcile_unavailable" if name in (CHECK, DRAFT_CHECK, CANVAS_CHECK, CHECK_CHANNEL) else "not_submitted"
     if name == PREVIEW:
         if PREVIEWS:
             try:
@@ -760,7 +854,7 @@ def dispatch(name, args):
             except (ValueError, KeyError, TypeError):
                 pass
         return {"status": "unavailable", "reason": "disabled_or_invalid"}
-    if name in (READ, SEARCH, THREAD, MEMBERS, HOME_CHANNELS, PROFILE, EMOJI_DIRECTORY, CHANNEL_HINTS, SUGGESTION, QUERY_HINTS, DETAILS, MEMBER_SCAN, WORKSPACE_SEARCH, FILE_COUNT, FILE_RESULTS, FILE_IDENTITY, CANVAS, FILE_PREVIEW) or name in SCANS:
+    if name in (READ, SEARCH, THREAD, MEMBERS, TODO_SUMMARY, HOME_CHANNELS, PROFILE, EMOJI_DIRECTORY, CHANNEL_HINTS, SUGGESTION, QUERY_HINTS, DETAILS, MEMBER_SCAN, WORKSPACE_SEARCH, FILE_COUNT, FILE_RESULTS, FILE_IDENTITY, CANVAS, FILE_PREVIEW) or name in SCANS:
         if name not in schemas or not Draft202012Validator(schemas[name]).is_valid(
             args
         ):
@@ -786,6 +880,9 @@ def dispatch(name, args):
                 if name == QUERY_HINTS:
                     kind = args["kind"]
                     query = QUERY_TARGETS[kind]
+                    reader.suggestion_reader(query, kind)
+                    if args.get("from_home"):
+                        return reader.query_from_home(reader.open_device(), QUERY_HOME, query, kind)
                     return reader.query_suggestions(reader.open_device(), query, kind, focus=args.get("focus", False))
                 if name == CHANNEL_HINTS:
                     return reader.channel_suggestions(reader.open_device(), CHANNEL_PREFIX)
@@ -796,10 +893,20 @@ def dispatch(name, args):
                         return {"status": "unavailable", "reason": "disabled_or_invalid"}
                     return reader.visible_custom_emoji(reader.open_device(), expand=args.get("expand", False),
                                                        pages=args.get("pages"), cursor=args.get("cursor"))
+                if name == TODO_SUMMARY:
+                    return reader.todo_summary(reader.open_device())
                 if name == HOME_CHANNELS:
                     return reader.home_channels(reader.open_device(), HOME_WORKSPACE, pages=args.get("pages", 1))
                 if name == PROFILE:
-                    return reader.visible_profile(reader.open_device(), PROFILE_NAME)
+                    if PROFILE_EMAIL_PIN is not None and not re.fullmatch(r"[a-f0-9]{64}", PROFILE_EMAIL_PIN):
+                        raise ValueError()
+                    if args.get("from_home"):
+                        home = json.loads(PROFILE_HOME)
+                        if not isinstance(home, dict) or set(home) != {"workspace","account"} or not all(
+                                isinstance(v,str) and v.strip() for v in home.values()):
+                            raise ValueError()
+                        return reader.profile_from_home(reader.open_device(), home["workspace"], home["account"], PROFILE_NAME, email_pin=PROFILE_EMAIL_PIN)
+                    return reader.visible_profile(reader.open_device(), PROFILE_NAME, email_pin=PROFILE_EMAIL_PIN)
                 if name == DETAILS:
                     profile = json.loads(DETAILS_PROFILE)
                     if not isinstance(profile, dict) or set(profile) != {"workspace", "channel"} or not all(
@@ -827,7 +934,13 @@ def dispatch(name, args):
                     profile = json.loads(SEARCH_PROFILE)
                     if not isinstance(profile, dict):
                         raise ValueError()
+                    if "known_message" in args and "resolve_index" not in args:
+                        return {"status":"unavailable","reason":"invalid_scan_options"}
                     linked = args.get("include_links", False)
+                    if "known_messages" in args:
+                        if not linked or "pages" not in args or "resolve_index" in args:
+                            return {"status":"unavailable","reason":"invalid_scan_options"}
+                        reader.search_evidence(SEARCH_LINK, args["known_messages"])
                     if "cursor" in args and not linked:
                         return {"status":"unavailable","reason":"invalid_scan_options"}
                     if linked and (not SEARCH_LINK or not SEARCH_SCROLL or "pages" not in args):
@@ -836,11 +949,12 @@ def dispatch(name, args):
                         if not SEARCH_LINK or "pages" in args or set(profile) != {"channel"}:
                             return {"status":"unavailable","reason":"invalid_scan_options"}
                         return reader.resolve_search(reader.open_device(), profile["channel"], args["query"],
-                                                     SEARCH_LINK, args["resolve_index"], scroll=SEARCH_SCROLL)
+                                                     SEARCH_LINK, args["resolve_index"], scroll=SEARCH_SCROLL,
+                                                     known_message=args.get("known_message"))
                     if "pages" in args:
                         if not SEARCH_SCROLL or set(profile) != {"channel"}:
                             return {"status":"unavailable","reason":"invalid_scan_options"}
-                        return reader.scan_search(reader.open_device(), profile["channel"], args["query"], args["pages"], target=SEARCH_LINK if linked else None, cursor=args.get("cursor"))
+                        return reader.scan_search(reader.open_device(), profile["channel"], args["query"], args["pages"], target=SEARCH_LINK if linked else None, cursor=args.get("cursor"), known_messages=args.get("known_messages"))
                     return reader.read("", args["query"], search_profile=profile)
                 if name in SCANS:
                     if PINNED_ROWS is not None:
@@ -866,8 +980,9 @@ def dispatch(name, args):
                         if not isinstance(filters["opener"], dict):
                             raise ValueError()
                     if args.get("include_attachment"):
-                        profile = json.loads(FILE_TARGET)
-                        if not isinstance(profile, dict):
+                        targets = THREAD_FILE_TARGETS if name == "slack_scan_thread" else SCAN_FILE_TARGETS
+                        profile = json.loads(targets or FILE_TARGET)
+                        if not isinstance(profile, list if targets else dict):
                             raise ValueError()
                         filters["file_profile"] = profile
                     if args["pages"] > 8 and args.get("direction") != "newer":
@@ -940,6 +1055,14 @@ def dispatch(name, args):
         return {"status": failure, "reason": "approval_required"}
     profile = grant.get("profile") if isinstance(grant, dict) else None
     mode = profile.get("mode") if isinstance(profile, dict) else None
+    if name == CHECK_CHANNEL:
+        def observe(target, host):
+            return reader.verified_channel_details(
+                reader.open_device(), {"workspace":target["workspace"], "channel":target["name"]},
+                None, discover_host=host, from_channel=True)
+        return inspect_channel_attempt(req, grant, STATE, CHECK_CHANNEL_HOST, observe)
+    if name == CREATE_CHANNEL:
+        return create_channel_once(req, grant, STATE, reader.ChannelCreation())
     if name in (CANVAS_EDIT, CANVAS_CHECK):
         if mode != "canvas" or profile.get("disposable_plain_text") is not True:
             return {"status":failure, "reason":"uncalibrated_target"}
@@ -973,7 +1096,11 @@ def dispatch(name, args):
         except Exception:
             reason = "pins_not_verified" if name == PINS else "reactions_not_verified"
             return {"status":"unavailable","reason":reason}
-    if "pinned" in req:
+    if req.get("operation") in ("patch", "delete_file"):
+        if mode != "channel":
+            return {"status":failure,"reason":"uncalibrated_target"}
+        ui = mutation.Mutation()
+    elif "pinned" in req:
         if mode != "channel":
             return {"status":failure, "reason":"uncalibrated_target"}
         ui = PinChannel()
@@ -1031,6 +1158,10 @@ async def check():
         args=["-B", "-m", "waydroid_slack_mcp"],
         env={
             "WAYDROID_SLACK_GRANT": "",
+            "WAYDROID_SLACK_CREATE_CHANNEL_HOST": CREATE_CHANNEL_HOST,
+            "WAYDROID_SLACK_CHECK_CHANNEL_HOST": CHECK_CHANNEL_HOST,
+            "WAYDROID_SLACK_CREATE_CHANNEL": "1" if CREATE_ENABLED else "",
+            "WAYDROID_SLACK_MUTATIONS": "1" if MUTATIONS else "",
             **({"WAYDROID_SLACK_SCAN_ALLOWLIST": PINNED_ROWS} if PINNED_ROWS is not None else {}),
             **{key.replace("_TITLE", "_LINK_TARGET"): LINK_TARGETS[name] for name, key in SCANS.items()},
             **{key: SCAN_TITLES[name] for name, key in SCANS.items()},
@@ -1044,14 +1175,18 @@ async def check():
             "WAYDROID_SLACK_EXPAND_EMOJI": "1" if EMOJI_EXPAND else "",
             "WAYDROID_SLACK_CUSTOM_EMOJI": "1" if EMOJI_ENABLED else "",
             "WAYDROID_SLACK_NAME_PREFIX": NAME_PREFIX,
+            "WAYDROID_SLACK_FULL_NAME": FULL_NAME,
             "WAYDROID_SLACK_PEOPLE_PREFIX": PEOPLE_PREFIX,
+            "WAYDROID_SLACK_QUERY_HOME_WORKSPACE": QUERY_HOME,
             "WAYDROID_SLACK_FOCUS_SEARCH": "1" if QUERY_FOCUS else "",
             "WAYDROID_SLACK_QUERY_SUGGESTIONS": "1" if QUERY_ENABLED else "",
             "WAYDROID_SLACK_CHANNEL_PREFIX": CHANNEL_PREFIX,
             "WAYDROID_SLACK_SUGGESTION_HANDLE": SUGGESTION_HANDLE,
             "WAYDROID_SLACK_HOME_WORKSPACE": HOME_WORKSPACE,
             "WAYDROID_SLACK_SCAN_HOME": "1" if HOME_SCROLL else "",
+            "WAYDROID_SLACK_TODO_SUMMARY": "1" if TODO_ENABLED else "",
             "WAYDROID_SLACK_PROFILE_NAME": PROFILE_NAME,
+            "WAYDROID_SLACK_PROFILE_HOME": PROFILE_HOME,
             "WAYDROID_SLACK_CHANNEL_TARGETS": TARGET_CONFIG,
             "WAYDROID_SLACK_DETAILS_PROFILE": DETAILS_PROFILE,
             "WAYDROID_SLACK_NAVIGATE_CHANNEL": DETAILS_SEARCH,
@@ -1065,6 +1200,8 @@ async def check():
             "WAYDROID_SLACK_CANVAS_FROM_CHANNEL": os.environ.get("WAYDROID_SLACK_CANVAS_FROM_CHANNEL", ""),
             "WAYDROID_SLACK_CANVAS_SHA256": CANVAS_PIN,
             "WAYDROID_SLACK_FILE_TARGET": FILE_TARGET,
+            "WAYDROID_SLACK_SCAN_FILE_TARGETS": SCAN_FILE_TARGETS,
+            "WAYDROID_SLACK_THREAD_FILE_TARGETS": THREAD_FILE_TARGETS,
             "WAYDROID_SLACK_FILE_PREVIEW_PROFILE": FILE_PROFILE,
             "WAYDROID_SLACK_SEARCH_LINK_TARGET": SEARCH_LINK,
             "WAYDROID_SLACK_SCAN_SEARCH": "1" if SEARCH_SCROLL else "",
@@ -1106,6 +1243,14 @@ def preview_channel(stream):
         packet = json.load(stream, object_pairs_hook=unique)
     except (ValueError, RecursionError):
         raise SystemExit("invalid_channel_request") from None
+    try:
+        validate_channel(packet)
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
+    return dict(arguments=packet, submitted=False, available=None)
+
+
+def validate_channel(packet):
     if (not isinstance(packet, dict) or set(packet) != {"workspace", "name", "is_private"}
             or type(packet["is_private"]) is not bool
             or not isinstance(packet["workspace"], str)
@@ -1113,17 +1258,17 @@ def preview_channel(stream):
             or not packet["workspace"].strip()
             or packet["workspace"].strip() != packet["workspace"]
             or not isinstance(packet["name"], str)):
-        raise SystemExit("invalid_channel_request")
+        raise ValueError("invalid_channel_request")
     name = packet["name"]
     if not name:
-        raise SystemExit("invalid_name_required")
+        raise ValueError("invalid_name_required")
     if len(name) > 80:
-        raise SystemExit("invalid_name_maxlength")
+        raise ValueError("invalid_name_maxlength")
     if not re.fullmatch("[a-z0-9_-]+", name):
-        raise SystemExit("invalid_name_specials")
+        raise ValueError("invalid_name_specials")
     if not re.search("[a-z0-9]", name):
-        raise SystemExit("invalid_name_punctuation")
-    return dict(arguments=packet, submitted=False, available=None)
+        raise ValueError("invalid_name_punctuation")
+    return packet
 
 
 def main():
@@ -1175,27 +1320,49 @@ def main():
         help="Probe handles in an exclusive private channel; may sync temporary drafts",
     )
     mode.add_argument(
-        "--check-layout", choices=("members", "search", "channel", "thread", "attachments", "canvas-format", "search-tabs", "create-menu", "create-workspace", "new-message"),
+        "--check-layout", choices=("members", "search", "channel", "thread", "attachments", "canvas-format", "search-tabs", "create-menu", "create-workspace", "create-name", "todo-editor", "files-home", "new-message"),
         help="Check one already open authorized Slack test screen; no navigation or input",
     )
     mode.add_argument("--canvas-fingerprint", metavar="HOST",
                       help="Verify open canvas link twice; overwrites clipboard, no editor input")
     mode.add_argument("--stage-file", metavar="NAME", help="Stage stdin in the local outbox only; never overwrite or submit")
+    mode.add_argument("--check-channel-visibility", action="store_true",
+                      help="Compare channel name and visibility on the final form; no clicks or workspace proof")
+    mode.add_argument("--preflight-private-channel", action="store_true",
+                      help="Temporarily select Private in the channel form, verify and return; never create")
+    mode.add_argument("--preflight-channel", action="store_true",
+                      help="Temporarily enter a name, inspect visibility and return; never create")
     mode.add_argument("--check-channel-target", action="store_true",
                       help="Validate local channel intent and inspect the open workspace selector; never submit")
     mode.add_argument("--preview-channel", action="store_true",
                       help="Validate channel name, workspace and explicit privacy locally; never submit")
+    mode.add_argument("--check-todo-time", action="store_true",
+                      help="Compare the empty to-do form with a timed custom create request on stdin; never submit")
+    mode.add_argument("--inspect-todo-time", action="store_true",
+                      help="Open and dismiss the calendar on an empty to-do form; never submit")
     mode.add_argument("--preview-todo", choices=("list", "create", "update"),
                       help="Normalize to-do arguments from stdin locally; never submit")
     mode.add_argument("--render-todos", action="store_true",
                       help="Render authorized offline todos.list pages; no device or network")
     args = parser.parse_args()
-    if args.check_channel_target:
+    if args.check_channel_target or args.check_channel_visibility or args.preflight_channel or args.preflight_private_channel:
         if PINNED_ROWS is not None:
             raise SystemExit("scan_only")
         target = preview_channel(sys.stdin)["arguments"]
+        if args.preflight_private_channel and not target["is_private"]:
+            raise SystemExit("private_target_required")
         try:
             with locked(STATE):
+                if args.preflight_channel or args.preflight_private_channel:
+                    evidence = reader.preflight_channel(reader.open_device(), target, choose_private=args.preflight_private_channel)
+                    print(json.dumps(evidence))
+                    if evidence["visibility_matched"] is not True:
+                        raise SystemExit(1)
+                    return
+                if args.check_channel_visibility:
+                    evidence = reader.check_layout(reader.open_device(), "create-visibility", target)
+                    print(json.dumps(evidence))
+                    return
                 evidence = reader.check_layout(reader.open_device(), "create-workspace", target["workspace"])
                 if evidence.get("expected_selected") is not True:
                     raise ValueError()
@@ -1204,7 +1371,9 @@ def main():
         except EmptySlackSurface:
             raise SystemExit("slack_surface_empty") from None
         except Exception:
-            raise SystemExit("workspace_unverified") from None
+            if args.preflight_channel or args.preflight_private_channel:
+                raise SystemExit("preflight_unverified_inspect_form") from None
+            raise SystemExit("visibility_unverified" if args.check_channel_visibility else "workspace_unverified") from None
         print(json.dumps(dict(status="workspace_matched", submitted=False, available=None,
                               visibility_verified=False, name_verified=False)))
         return
@@ -1219,6 +1388,40 @@ def main():
             raise SystemExit("attachment_already_exists") from None
         except (ValueError, OSError):
             raise SystemExit("attachment_not_staged") from None
+        return
+    if args.inspect_todo_time or args.check_todo_time:
+        if PINNED_ROWS is not None:
+            raise SystemExit("scan_only")
+        if args.check_todo_time:
+            from .todos import preview
+            from datetime import datetime
+            try:
+                packet = json.load(sys.stdin)
+                if (not isinstance(packet, dict) or set(packet) != {"timezone", "arguments"}
+                        or not isinstance(packet["arguments"], dict)
+                        or set(packet["arguments"]) != {"title","date_due"}):
+                    raise ValueError()
+                zone = packet["timezone"]
+                due = preview("create", packet["arguments"], zone)["date_due"]
+                if due % 60:
+                    raise ValueError()
+            except (ValueError, TypeError, KeyError, OverflowError, OSError, RecursionError):
+                raise SystemExit("invalid_todo_time_request") from None
+        try:
+            with locked(STATE):
+                result = reader.inspect_todo_time(reader.open_device())
+                if args.check_todo_time:
+                    local = datetime.fromisoformat(result["displayed_local"])
+                    matched = local.tzinfo is not None and result["timezone"] == zone and local.timestamp() == due
+                    result = dict(status="time_checked", time_matched=matched, submitted=False,
+                                  title_verified=False)
+        except DeviceBusy:
+            raise SystemExit("device_busy") from None
+        except Exception:
+            raise SystemExit("todo_time_unverified") from None
+        print(json.dumps(result))
+        if args.check_todo_time and not result["time_matched"]:
+            raise SystemExit(1)
         return
     if args.render_todos:
         from .todos import render_pages
@@ -1255,10 +1458,10 @@ def main():
     if args.check_layout:
         config = {"members": MEMBERS_PROFILE, "search": SEARCH_PROFILE,
                   "channel": TITLE, "thread": THREAD_TITLE, "attachments": None, "canvas-format": None, "search-tabs": None, "create-menu": None,
-                  "new-message": None, "create-workspace": os.environ.get("WAYDROID_SLACK_EXPECT_WORKSPACE")}[args.check_layout]
+                  "new-message": None, "todo-editor": None, "files-home": None, "create-name": None, "create-workspace": os.environ.get("WAYDROID_SLACK_EXPECT_WORKSPACE")}[args.check_layout]
         reason = "missing_config"
         try:
-            if not config and args.check_layout not in ("attachments", "canvas-format", "search-tabs", "create-menu", "create-workspace", "new-message"):
+            if not config and args.check_layout not in ("attachments", "canvas-format", "search-tabs", "create-menu", "create-workspace", "create-name", "todo-editor", "files-home", "new-message"):
                 raise ValueError()
             reason = "device_busy"
             with locked(STATE):
@@ -1356,11 +1559,13 @@ def main():
             if issue in (
                 "target_not_verified",
                 "parent_not_visible",
+                "invalid_peer_navigation",
                 "witness_ts_required",
                 "witness_not_visible",
                 "message_margin_unavailable",
                 "thread_margin_unavailable",
                 "thread_menu_unavailable",
+                "message_menu_opened_profile",
                 "message_menu_left_slack",
                 "message_menu_unverified",
                 "viewport_obstructed",
@@ -1420,7 +1625,7 @@ def main():
             packet = json.load(sys.stdin)
             if set(packet) != {"name", "arguments"} or packet["name"] not in (
                 SEND,
-                PIN, PINS, REACTORS, SCHEDULE, CANVAS_EDIT,
+                PIN, PINS, REACTORS, SCHEDULE, CANVAS_EDIT, mutation.DELETE, CREATE_CHANNEL,
                 DRAFT,
                 EDIT,
                 REACT,

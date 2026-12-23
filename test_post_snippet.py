@@ -36,3 +36,15 @@ class PostSnippet(unittest.TestCase):
         self.row["children"].append(n("snippet_preview_view"))
         with self.assertRaises(ValueError):
             self.ui.delivered(self.nodes,"fixture",channel_view=self.nodes)
+
+    def test_inline_png(self):
+        self.ui.req["files"]=["image.png"]
+        self.preview.update(identifier="com.Slack:id/file_frame_layout",clickable=True,
+                            text="Open image: image.png.",children=[n("image_preview_view",children=[n("image_preview")])])
+        self.ui.delivered(self.nodes,"fixture",channel_view=self.nodes)
+        self.preview["text"]="Open image: image.png.exe."
+        with self.assertRaises(ValueError):
+            self.ui.delivered(self.nodes,"fixture",channel_view=self.nodes)
+        self.preview.update(text="Open image: image.png.",children=[])
+        with self.assertRaises(ValueError):
+            self.ui.delivered(self.nodes,"fixture",channel_view=self.nodes)

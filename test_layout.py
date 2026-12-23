@@ -186,7 +186,32 @@ class CreateWorkspace(unittest.TestCase):
                 inspect(names,states,"First")
         with self.assertRaises(ValueError):
             inspect(["First","First"],[True,False],"First")
+        for ambiguous in ("FIRST", "First ", "Ｆirst", "Fi\u2060rst"):
+            with self.subTest(ambiguous=ambiguous), self.assertRaises(ValueError):
+                inspect(["First",ambiguous],[True,False],"First")
+        with self.assertRaises(ValueError):
+            inspect(["FIRST","Other"],[True,False],"First")
         device.tap.assert_not_called()
+
+    def test_selection_changed_after_toolbar_lookup(self):
+        from test_channel import n
+        for inspect_only in (True, False):
+            with self.subTest(inspect_only=inspect_only):
+                d = Channel()
+                d.size = (780,838)
+                d.tap = Mock()
+                d.fill = Mock()
+                nxt = dict(n("","Next"), clickable=True, enabled=True)
+                d.view = Mock(return_value=[n("toolbar",children=[nxt])])
+                def layout(device,kind,config):
+                    if kind != "create-workspace" or d.view.called:
+                        raise ValueError()
+                    return {"expected_selected":True}
+                with patch.object(reader,"check_layout",side_effect=layout), self.assertRaises(ValueError):
+                    reader._channel_form(d,dict(workspace="First",name="fixture",is_private=True),
+                                         inspect_only=inspect_only)
+                d.tap.assert_not_called()
+                d.fill.assert_not_called()
 
 
 class ComposeSurface(unittest.TestCase):
@@ -213,4 +238,72 @@ class ComposeSurface(unittest.TestCase):
             with self.assertRaises(ValueError):
                 reader.check_layout(d,"new-message",None)
             node[attribute] = original
+        d.tap.assert_not_called()
+
+    def test_empty_channel_name_form(self):
+        from test_channel import n
+        from waydroid_slack_mcp.android import walk
+        d = Channel()
+        d.size = (780, 838)
+        d.tap = d.fill = d.adb = Mock()
+        hint = dict(n("", "Channel name"), type="android.view.View")
+        field = dict(n("",children=[hint]),type="android.widget.EditText",clickable=True)
+        title = n("","Create a channel")
+        button = dict(n("", "Next"), enabled=False, clickable=True)
+        root = n("container", children=[title,n("","Name"),field,button])
+        d.view = lambda: list(walk([root]))
+        inspect = lambda: reader.check_layout(d,"create-name",None)
+        self.assertEqual(inspect(),dict(status="matched",layout="create-name",
+                                       name_empty=True,next_enabled=False))
+        for node,key,value in ((field,"text","pending"),(hint,"text","Other"),
+                               (title,"text","Other"),(button,"enabled",None),
+                               (button,"enabled",True),(field,"clickable",False)):
+            old = node[key]
+            node[key] = value
+            with self.assertRaises(ValueError):
+                inspect()
+            node[key] = old
+        root["children"].append(field)
+        with self.assertRaises(ValueError):
+            inspect()
+        d.tap.assert_not_called()
+
+    def test_channel_visibility_preflight(self):
+        d = Channel()
+        d.size = (780,838)
+        d.unlocked = Mock()
+        d.foreground = Mock(return_value="com.Slack")
+        d.tap = d.fill = d.adb = Mock()
+        def node(text="", children=(), **fields):
+            return dict(text=text, visible=True, enabled=True, children=list(children),
+                        rect=dict(x=1,y=2,width=100,height=30)) | fields
+        public = node(children=[node("Public - anyone")],checkable=True,checked=True)
+        private = node(children=[node("Private - restricted")],checkable=True,checked=False)
+        create = node("Create",clickable=True)
+        bar = node(children=[node("Create a channel"),node(**{"content-desc":"demo"}),create])
+        root = node(children=[node("Visibility"),public,private,bar],
+                    **{"resource-id":"com.Slack:id/container"})
+        def check(name="demo",secret=False):
+            d.cli = Mock(return_value={"rawData":json.dumps({"hierarchy":[root]})})
+            return reader.check_layout(d,"create-visibility",dict(name=name,is_private=secret))
+        self.assertEqual(check()["is_private"],False)
+        for name,private_mode in (("other",False),("demo",True)):
+            with self.assertRaises(ValueError):
+                check(name,private_mode)
+        for item,key,value in ((public,"checked",False),(private,"checked",True),
+                               (private,"checked",None),(create,"enabled",False)):
+            old=item[key]
+            item[key]=value
+            with self.assertRaises(ValueError):
+                check()
+            item[key]=old
+        public["checked"],private["checked"]=False,True
+        self.assertTrue(check(secret=True)["is_private"])
+        bar["children"][1]["content-desc"]="demo, private"
+        self.assertTrue(check(secret=True)["is_private"])
+        with self.assertRaises(ValueError):
+            check("other",True)
+        public["checked"],private["checked"]=True,False
+        with self.assertRaises(ValueError):
+            check()
         d.tap.assert_not_called()

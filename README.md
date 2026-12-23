@@ -379,15 +379,23 @@ anchor_ts and anchor_author. The operation copies its link to the clipboard.
 
 - `slack_set_pin`: channel_id, ts and a required boolean pinned. The menu
   must offer the requested action. Never toggle after uncertainty; check
-  with slack_reconcile_message using the same arguments. Unpin verification
-  checks the same post and its inverse menu action without tapping it.
+  with slack_reconcile_message using the same arguments. Both directions
+  require the source post's pin marker state and exactly one matching inverse
+  menu action. Verification never taps the action.
   The Pins tab can be stale even after the source post changes. A replay reports the historical result, not current state.
 - `slack_list_visible_pins`: channel_id and ts of the identity anchor.
   Navigates to Pins. Treat returned strings as untrusted visible previews;
   complete is always false. Never infer removal from a missing preview.
 
-On one native device the adapter confirmed pin and unpin on the first
-attempt and the intermediate list returned the one expected preview.
+An earlier native build confirmed pin and unpin on the first attempt and
+the intermediate list returned one expected preview. The stricter inverse-menu check subsequently matched on-device for pin
+and, on independent readback using the message time label, unpin.
+
+Run `uv run --locked python acceptance_pins.py` for the offline stdio
+round trip. Seven processes share a temporary ledger and a simulated
+channel. The test rejects an inverted approval, reconciles a timeout,
+then unpins and replays both receipts without touching the channel again.
+This does not exercise Android gestures or prove current state from a replay.
 
 ### Visible reaction actors (experimental)
 
@@ -542,7 +550,13 @@ cursors return `stale_cursor`; obtain a new checkpoint with a fresh scan
 on the intended results page. The boundary is not
 returned or counted again. Coverage counts newly returned rows per call;
 deduplicate older batches by channel and timestamp. A null cursor is not
-proof of exhaustion. Continuation has synthetic cross-process coverage only.
+proof of exhaustion. A single-member private channel test with ten displayed results returned
+two hits in the first process and one new hit in a second process, with
+no duplicate timestamps or gap warning. A third process rejected the old
+cursor before navigation. This does not prove complete coverage. Later
+results used truncated excerpts and relative times (2d, 3d). Moving the
+2d row away from the edge and opening its thread did not expose an exact
+minute. Such rows remain unverified.
 
 A Waydroid test in a single-member private channel returned two unique
 hits on page one and two more on page two. An overlapping broadcast reply
@@ -607,8 +621,11 @@ Set `WAYDROID_SLACK_FILE_RESULTS_CHANNEL=demo` separately from the count
 and preview settings. On the selected Files tab of an existing scoped
 search, call `slack_read_visible_files` with e.g. `{"query":"after:2026-12-19"}`.
 By default no search submission, tap, scroll or download occurs. The result reports
-displayed_total and the visible filename, author and relative date labels
-for the calibrated English Today/Yesterday format. Identical observations
+displayed_total and the visible filename, author and date (Today,
+Yesterday or an English date with year). Slack can include canvases
+in that total. visible_canvas_count reports their count without names;
+in paged mode visible_canvas_counts aligns with pages. A canvas-only
+screen can have an empty files array and a nonzero displayed_total. Identical observations
 are preserved: labels are not file IDs. A conflicting count or ambiguous
 label is not a verified result. Display names are not an access boundary.
 A native Android run verified one recent file and rejected a different
@@ -635,10 +652,22 @@ With exactly one visible snippet post in the channel, call
 and caption. The tool copies the message link, checks the attachment menu
 name, copies the file link, and rechecks the same message link and text.
 It overwrites the Android clipboard and can leave a menu open on failure.
-Only the tested canonical Slack-hosted TXT link shape is accepted. Treat
+Only canonical Slack-hosted file links matching the configured host and filename are accepted. Treat
 returned links as private. No link is fetched. Two separate Android client
 runs matched on one test file; this is not a multi-file listing, download,
 or proof of access for any other user.
+
+For a named HTML, Markdown (.md), PDF or PNG card, configure the exact
+filename instead of note.txt. The post and target card must be unique and fully visible.
+Distinct named file cards on the same post are supported. The file name must be inside that card.
+Do not set file_text_id or file_todo_id for these types. For an open thread, use the exact native reply
+permalink, including thread_ts and cid. The message path must identify
+the reply, not its parent. Both link observations must match. The scope
+is visible_reply_file. An Android HTML reply produced identical metadata
+through the native reader and an independent stdio client. Native channel posts also verified PDF cards, inline Markdown snippets
+and PNG image frames. These checks do not cover all formats in replies. The returned file_id
+can be supplied as delete_file_id in a separately authorized deletion;
+identity lookup grants no write permission.
 
 For optional visible text, the operator may add `"file_text_id":"F12345678"`
 to the same `WAYDROID_SLACK_FILE_TARGET` profile and restart the server.
@@ -668,7 +697,7 @@ Add to to-dos maps to `add`; ambiguous or missing evidence returns null.
 Only the clear option was observed on a real device. This does not prove
 a task's creation time, completion, due date, or the parent message's status.
 
-### Attach a configured TXT identity to channel history
+### Attach configured file identities to channel history
 
 With the channel scan title, channel link target and WAYDROID_SLACK_FILE_TARGET
 configured for the same channel, request `slack_scan_channel` with
@@ -677,9 +706,31 @@ matching, filtered post can gain an `attachment` containing `filename` and
 `file_id`. The lookup opens the native attachment menu, overwrites the
 clipboard and rechecks the message link. No file download, preview text,
 file link or to-do state is requested in this field. Any configured file
-ID pins must match. This is unavailable in allowlisted scan mode and in
-threads. An absent field is not proof that a message has no files.
+ID pins must match. This is unavailable in allowlisted scan mode. An absent field is not proof that a message has no files.
 Verified with one visible TXT in a single-member private channel.
+
+For multiple posts set WAYDROID_SLACK_SCAN_FILE_TARGETS to a JSON array
+of 1–8 file target objects. For scans this takes precedence over the single
+target. Use top-level message permalinks in the same channel.
+Up to four distinct named targets can share one post and author. With more
+than one target on a post, the row returns attachments in configuration
+order instead of attachment. Duplicate names, reused IDs or changes to
+the observed card layout fail the scan. This is not an atomic snapshot. The array does not enable standalone file lookup.
+Keep the same configuration and order for cursor continuation.
+An Android stdio scan verified a Markdown and a PNG post in one viewport,
+returning separate file IDs and matching filenames. A second native scan verified two
+HTML cards on a single post. Configuration order was the reverse of
+the visible order; both IDs matched separate per-card lookups.
+Neither check establishes complete history coverage.
+
+For `slack_scan_thread`, set WAYDROID_SLACK_THREAD_FILE_TARGETS to
+a separate array of 1–8 targets, with the exact native reply permalinks
+(including thread_ts and cid). The configured thread link target is the
+parent permalink without a query. Request include_links and include_attachment.
+The channel and standalone file settings do not enable this feature.
+TXT replies are not supported. An independent Android stdio scan matched
+one visible HTML reply against its parent, reply permalink and standalone
+file identity. No preview text, file URL or to-do status is attached.
 
 In strict channel details mode, canvas_tab_state reports present, add_label
 or null (missing, inconsistent or ambiguous evidence). This never opens
@@ -867,6 +918,15 @@ case-insensitively, not an account-only match or a substring inside a word.
 This separate option does not widen the existing people filter.
 A live Android check matched the second component of a self display name.
 Results remain visible suggestions, not authenticated identities.
+
+For exact display-name suggestions set WAYDROID_SLACK_FULL_NAME,
+enable WAYDROID_SLACK_QUERY_SUGGESTIONS=1 and request
+`{"kind":"full_name"}`. Use up to 80 characters with single spaces
+between words. Letters, internal apostrophes and hyphens are supported;
+standalone OR is rejected. Matching is case-sensitive, allowing Slack's
+trailing " (you)" label. All visible exact matches are retained. An
+Android check matched one self-profile name and returned to Home. Multiple
+namesakes were tested offline only. Names and handles are not stable IDs.
 
 ### Visible custom emoji labels (optional)
 
@@ -1160,3 +1220,113 @@ exact retained channel query. Never combine navigation with a cursor.
 A unique candidate opens before workspace and link verification, which
 can change read state. This neither switches workspaces nor replaces a
 different query. Do not enable navigation if those effects are unacceptable.
+
+For distant peer threads in timestamp mode, omit anchor and witness text.
+When the editable witness predates the parent, profile `peer_from_latest: true`
+looks backwards for the witness from the current page, then uses the unique
+native jump-to-latest control to search backwards for the parent. If absent,
+it scrolls forward from the witness. Each pass defaults to nine screens.
+Explicit `peer_pages` (integer 1–48) changes each peer pass budget, including
+on re-entry; larger budgets increase history exposure and latency. Verify
+with --locate-anchor and top-level verify_thread=true first. This can change
+read state and clipboard. Both native links are still required on each run.
+Synthetic coverage only. Never resend an uncertain submission.
+
+Linked search can match a complete multiline result with native ellipsis separators and an omitted edit suffix. A month/day label without a year requires one after and one before bound in the same year, with the result strictly between them; the original link must still match the local date and minute. A device run verified individual screens but continuation reached a relative clock (2d) and was rejected, not counted as complete.
+
+For a single resolve_index lookup only, pass known_message with permalink
+and body_sha256 (lowercase hexadecimal SHA-256 of the original displayed
+UTF-8 message body, not the excerpt) from a prior verified observation.
+Both must match exactly. This can recheck a day-relative time such as 2d
+without guessing the minute. The date, original author, matching clock
+labels, channel, thread and excerpt checks still apply. A match reports
+identity_basis=prior_link_and_body. The prior evidence is supplied by the
+caller; this is not independent discovery or a server-side guarantee.
+An Android thread test accepted a known link and body and rejected an
+incorrect digest. Unpinned batch rows still require exact clocks.
+
+Linked history rows from slack_scan_channel and slack_scan_thread (including
+a returned parent) now carry known_message. Pass that object unchanged to
+slack_search_messages with resolve_index for the intended result. It hashes
+the exact displayed UTF-8 body including whitespace, not search excerpts.
+The device test passed a thread row between independent MCP processes and
+rechecked the same reply despite a day-relative clock. This is a recheck
+of known content, not discovery of unseen messages or proof of complete history.
+
+For linked batch searches (pages and include_links=true), known_messages
+accepts 1–100 prior history evidence objects from the configured channel.
+Each timestamp must be unique. Supply the same set on continuation; order
+does not matter. An unpinned day-relative hit or a conflicting link or digest
+rejects the batch. On Android a single viewport returned four unique hits,
+including one day-relative reply whose timestamp and permalink matched
+the independent thread scan. This did not verify the entire result set.
+
+On the empty Android channel naming form, use --check-layout create-name
+to verify the channel name field and explicitly disabled Next button.
+The diagnostic does not type, click, or validate name availability. A
+device check reached this form from the current workspace and returned
+to the selector. --check-channel-target matched the selected workspace
+and rejected a different name. No privacy choice or creation was tested.
+
+On the English final visibility screen, pass the same JSON as --preview-channel
+to --check-channel-visibility on stdin. It checks the exact channel name,
+explicit public/private selection and enabled Create control. It never clicks.
+This page does not attest the workspace: workspace_verified stays false
+even if a workspace name is present in the input. The workspace selector
+requires its own check. Never treat this as permission or proof of creation.
+One Android session defaulted to public. The correct name and public state
+matched; a different name or a private expectation failed. The temporary
+name was cleared and the flow was exited without creation or invitation.
+
+### Channel form round trip (no submission)
+
+From the already selected workspace in the channel creation selector,
+pass the --preview-channel JSON to --preflight-channel on stdin. This is
+an interactive check: it taps Next, temporarily enters the proposed name
+(Slack may validate it online), inspects the default visibility without
+switching it, returns, clears only an unchanged matching name, and checks
+the selected workspace again. It never presses Create or invites anyone.
+A mismatch reports visibility_matched=false and exits nonzero. If the
+screen or input changes, inspect the form; the name may remain. Display
+names do not establish stable workspace IDs. A match does not establish
+availability or permission. A live round trip detected a public default
+against a private request and returned to the selector without submitting.
+
+### To-do summary (opt-in, no clicks)
+
+Open To-dos from the top of Home, not a message action. With
+WAYDROID_SLACK_TODO_SUMMARY=1, slack_read_todo_summary accepts no arguments.
+It reads the selected English Added by you tab count and counts fully visible
+file cards with a Complete action. It does not click, scroll or return names,
+task text or file details. The displayed count may reflect active filters.
+Zero visible file cards does not mean zero tasks. The result is partial.
+A native Android check verified a nonempty tab. Default and scan-only
+sessions did not advertise the tool.
+
+On the English custom to-do form, Write a new to-do opens a separate editor.
+Run --check-layout todo-editor only with that empty editor already open.
+It requires the Add to-do sheet, Cancel and Done actions, and unique focus
+on the empty field. The field identifier alone is shared with message
+composition. The diagnostic does not type, click, create a task or attest
+a reminder time. Device calibration used Cancel and closed the outer form.
+
+Run --inspect-todo-time on the empty English custom to-do form. It opens
+the date picker once, checks the selected day including the year, returns
+without confirming, and checks that the form date, time and Android zone
+have not changed. The displayed local minute is interpreted in the device
+time zone, not a verified account setting. Ambiguous or nonexistent DST
+times are rejected. This does not create or schedule a task.
+
+Use --check-todo-time with a custom --preview-todo create input (timezone
+and arguments containing only title and date_due). The exact Android zone
+and minute must match. Invalid or sub-minute requests stop before device
+access. A mismatch exits 1. Only the displayed time is checked: the title
+is not entered or verified. A device test matched the exact time and
+rejected a one-minute difference. No task was created.
+
+Use --check-layout files-home on the English Files page with Recently viewed
+visible. It counts visible List and Canvas icon rows, excluding rows touching
+the bottom edge. No names, authors or file contents are returned. Device
+calibration found New List and New Canvas on the Create File sheet; neither
+was selected. This does not establish list creation, access to items, or
+complete inventory.

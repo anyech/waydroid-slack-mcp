@@ -532,3 +532,96 @@ class RecoveryLedger(Fixture):
         run()
         run()
         self.assertEqual(self.ui.calls, ["rebuild"])
+
+class LastFrameExpiry(unittest.TestCase):
+    def test_expiry_during_button_refresh(self):
+        from waydroid_slack_mcp.pins import PinChannel
+        for kind in ("send", "edit", "reaction", "pin", "schedule"):
+            with self.subTest(kind=kind), patch("time.time",return_value=1700000000) as clock, patch("time.sleep"):
+                d = PinChannel() if kind=="pin" else Channel()
+                d.deadline = 1700000001
+                button = {"ref":"@e1","text":kind}
+                d.ready = d.action = Mock(return_value=button)
+                d.view = Mock(return_value=[])
+                d.unlocked = Mock()
+                d.foreground = Mock(return_value="com.Slack")
+                clicks = []
+                def cli(*args):
+                    if args==("dump","ui"):
+                        clock.return_value=d.deadline
+                        return {"elements":[button]}
+                    clicks.append(args)
+                d.cli=cli
+                with self.assertRaises(ValueError):
+                    if kind=="schedule":
+                        from waydroid_slack_mcp.scheduling import schedule
+                        schedule(d,1700006400,d.deadline)
+                    else:
+                        d.submit()
+                self.assertEqual(clicks,[])
+                d.tap(button)
+                self.assertEqual(clicks,[("io","tap","@e1")])
+
+class FinalRefreshLedger(Fixture):
+    def test_unissued_gesture_does_not_block_recovery(self):
+        from waydroid_slack_mcp.core import digest
+        from waydroid_slack_mcp.pins import PinChannel
+        for kind in ("send","pin","schedule"):
+            for expired in (True,False):
+                with self.subTest(kind=kind,expired=expired), tempfile.TemporaryDirectory() as root, \
+                     patch("time.time",return_value=1700000000) as clock:
+                    state = Path(root)
+                    req = dict(self.req,files=[])
+                    req.pop("thread_ts")
+                    if kind=="schedule":
+                        req["post_at"]=1700006400
+                    if kind=="pin":
+                        req.update(ts="1700000000.123456", pinned=True)
+                    grant = dict(self.grant,expires_at=1700000001,digest=digest(req,{}))
+                    d = PinChannel() if kind=="pin" else Channel()
+                    d.prepare = Mock(return_value=True)
+                    d.view = Mock(return_value=[])
+                    d.ready = d.action = Mock(return_value={"ref":"@e1"})
+                    def refresh(*args):
+                        if expired:
+                            clock.return_value=grant["expires_at"]
+                        return "@e1"
+                    d.check_tap_target = Mock(side_effect=refresh)
+                    d._dispatch_tap = Mock(side_effect=TimeoutError())
+                    def run():
+                        return execute(req,grant,self.root,state,d)
+                    result=run()
+                    if expired:
+                        d._dispatch_tap.assert_not_called()
+                        self.assertEqual(result["status"],"not_submitted")
+                        self.assertFalse(list(state.glob("*.pending")))
+                    else:
+                        self.assertEqual(result["status"],"schedule_unknown" if kind=="schedule" else "unknown")
+                        self.assertTrue(list(state.glob("*.pending")))
+                        self.assertEqual(run()["status"],result["status"])
+                        d._dispatch_tap.assert_called_once()
+
+    def test_expiry_after_schedule_long_press_retains_reservation(self):
+        from waydroid_slack_mcp.android import guarded_tap
+        from waydroid_slack_mcp.core import digest
+        req = dict(self.req,files=[],post_at=1700006400)
+        req.pop("thread_ts")
+        grant = dict(self.grant,expires_at=1700000001,digest=digest(req,{}))
+        d = Channel()
+        d.prepare = Mock(return_value=True)
+        d._dispatch_tap = Mock()
+        with patch("time.time",return_value=1700000000) as clock:
+            def refresh(button, package):
+                if button=="confirm":
+                    clock.return_value=grant["expires_at"]
+                return button
+            d.check_tap_target = refresh
+            def booking(ui, stamp, deadline, **kwargs):
+                guarded_tap(ui,"send",deadline,long=True,first=True)
+                guarded_tap(ui,"confirm",deadline)
+            with patch("waydroid_slack_mcp.core.schedule",side_effect=booking):
+                for _ in range(2):
+                    result=execute(req,grant,self.root,self.root,d)
+                    self.assertEqual(result["status"],"schedule_unknown")
+            self.assertEqual(len(list(self.root.glob("*.pending"))),1)
+            d._dispatch_tap.assert_called_once_with("send",True)

@@ -166,3 +166,123 @@ class FileIdentity(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.read()
         self.device.copy_link.assert_called_once()
+
+    def named_card(self, name="note.html"):
+        self.profile["filename"]=name
+        self.row["rect"].update(height=130,width=280)
+        self.snippet["identifier"]="com.Slack:id/file_preview_view"
+        self.snippet["rect"].update(height=60,width=230)
+        field=n("file_name",name)
+        field["rect"]["y"]=90
+        self.snippet["children"]=[field]
+        self.menu=[n("title",name),n("title","Copy link")]
+        self.device.copy_link.return_value=self.url.replace("note.txt",name)
+        self.device.press_card_menu=Mock()
+        return field
+
+    def test_named_attachment_metadata_only(self):
+        for ext in ("html","md","pdf","png"):
+            with self.subTest(ext=ext):
+                self.named_card("note."+ext)
+                self.device.copy_message_url.side_effect=[self.post,self.post]
+                self.device.tap.reset_mock()
+                result=self.read()
+                self.assertEqual(result["file_id"],"F12345678")
+                self.assertEqual(result["filename"],"note."+ext)
+                self.assertNotIn("text",result)
+                self.device.tap.assert_called_once_with(self.snippet,True)
+                self.assertEqual(self.device.press_card_menu.call_count,2)
+
+    def test_named_card_rejects_ambiguous_or_clipped(self):
+        import copy
+        for case in ("duplicate","wrong","outside","text","missing"):
+            with self.subTest(case=case):
+                field=self.named_card()
+                self.row["children"]=self.row["children"][:2]+[self.snippet]
+                self.profile.pop("file_text_id",None)
+                if case=="duplicate":
+                    self.row["children"].append(copy.deepcopy(self.snippet))
+                if case=="wrong":
+                    field["text"]="other.html"
+                if case=="outside":
+                    field["rect"]["y"]=150
+                if case=="text":
+                    self.profile["file_text_id"]="F12345678"
+                if case=="missing":
+                    self.snippet["children"]=[]
+                with self.assertRaises(ValueError):
+                    self.read()
+                self.device.tap.assert_not_called()
+                self.device.copy_message_url.assert_not_called()
+
+    def test_named_card_replaced_after_copy(self):
+        self.named_card()
+        self.device.copy_message_url.side_effect=[self.post,self.post[:-1]+"9"]
+        with self.assertRaises(ValueError):
+            self.read()
+        self.device.copy_link.assert_called_once()
+
+    def test_named_reply_bound_to_parent(self):
+        target=self.post+"?thread_ts=1700000000.000001&cid=C12345678"
+        self.named_card()
+        self.nodes[0]=n("toolbar_subtitle","#demo")
+        self.nodes[2]["identifier"]="com.Slack:id/replies_list"
+        self.profile["permalink"]=target
+        self.device.copy_message_url.side_effect=[target,target]
+        result=self.read()
+        self.assertEqual(result["scope"],"visible_reply_file")
+        self.assertEqual(result["permalink"],target)
+        self.assertEqual(self.device.press_card_menu.call_args.args[-1],"replies_list")
+        self.device.copy_link.reset_mock()
+        self.device.copy_message_url.side_effect=[target.replace("000001&","000002&")]
+        with self.assertRaises(ValueError):
+            self.read()
+        self.device.copy_link.assert_not_called()
+        for bad in (target.replace("000001&","123456&"),target[:-1]+"9",target.replace("000001&","999999&")):
+            self.profile["permalink"]=bad
+            self.device.press_card_menu.reset_mock()
+            with self.assertRaises(ValueError):
+                self.read()
+            self.device.press_card_menu.assert_not_called()
+
+    def test_markdown_inline_preview(self):
+        self.profile["filename"]="note.md"
+        self.menu[0]["text"]="note.md"
+        self.device.copy_link.return_value=self.url.replace(".txt",".md")
+        self.device.press_card_menu=Mock()
+        result=self.read()
+        self.assertEqual(result["file_id"],"F12345678")
+        self.assertNotIn("text",result)
+        self.assertEqual(self.device.press_card_menu.call_count,2)
+        self.device.copy_message_url.side_effect=[self.post,self.post]
+        self.menu[0]["text"]="wrong.md"
+        with self.assertRaises(ValueError):
+            self.read()
+
+    def test_png_image_frame(self):
+        self.named_card("note.png")
+        self.snippet.update(identifier="com.Slack:id/file_frame_layout",clickable=True,
+                            text="Open image: note.png.",children=[n("image_preview_view",children=[n("image_preview")])])
+        self.assertEqual(self.read()["file_id"],"F12345678")
+        self.snippet["text"]="Open image: note.png.exe."
+        self.device.copy_message_url.reset_mock()
+        with self.assertRaises(ValueError):
+            self.read()
+        self.device.copy_message_url.assert_not_called()
+
+    def test_named_sibling_selection(self):
+        from copy import deepcopy
+        self.named_card()
+        other=deepcopy(self.snippet)
+        other["children"][0]["text"]="other.pdf"
+        other["rect"]["y"]=141
+        other["rect"]["height"]=30
+        other["children"][0]["rect"]["y"]=145
+        self.row["children"].insert(2,other)
+        self.assertEqual(self.read()["filename"],"note.html")
+        self.device.tap.assert_called_once_with(self.snippet,True)
+        self.device.tap.reset_mock()
+        other["children"][0]["text"]="note.html"
+        with self.assertRaises(ValueError):
+            self.read()
+        self.device.tap.assert_not_called()

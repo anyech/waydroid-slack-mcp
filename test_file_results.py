@@ -93,3 +93,35 @@ class FileResults(unittest.TestCase):
         for invalid in (True,0,9):
             with self.assertRaises(ValueError):
                 reader.visible_files(self.ui,"demo","sample",pages=invalid)
+
+    def test_full_file_date(self):
+        row="File, sample.txt, Alex, "
+        result=self.read(screen(row+"Dec 21, 2026",row+"Yesterday"))
+        self.assertEqual([item["displayed_date"] for item in result["files"]],["Dec 21, 2026","Yesterday"])
+        for suffix in ("Feb 29, 2025","Dec 32, 2026","Dec 21","Dec 21, 26","other, Dec 21, 2026","Yesterday, 2026"):
+            with self.subTest(suffix=suffix), self.assertRaises(ValueError):
+                self.read(screen(row+suffix))
+        self.ui.tap.assert_not_called()
+
+    def test_canvas_mixed_page_and_no_extra_swipe(self):
+        canvas="Canvas, hidden-title, hidden-author, Today"
+        file="File, sample.txt, Alex, Yesterday"
+        result=self.read(screen(canvas,file))
+        self.assertEqual(result["visible_canvas_count"],1)
+        self.assertEqual(result["displayed_total"],2)
+        self.assertEqual(len(result["files"]),1)
+        self.assertNotIn("hidden",str(result))
+        result=reader.visible_files(self.ui,"demo","sample",pages=8)
+        self.assertEqual(result["visible_canvas_counts"],[1])
+        self.assertEqual(len(result["pages"]),1)
+        self.ui.adb.assert_not_called()
+        self.ui.tap.assert_not_called()
+        result=self.read(screen(canvas))
+        self.assertEqual(result["files"],[])
+        self.assertEqual(result["visible_canvas_count"],1)
+        self.assertFalse(result["complete"])
+        with self.assertRaises(ValueError):
+            self.read(screen(canvas,file,total=1))
+        clipped=screen(canvas,file)
+        next(n for n in clipped if n.get("text")==canvas)["rect"]["y"]=100
+        self.assertEqual(self.read(clipped)["visible_canvas_count"],0)

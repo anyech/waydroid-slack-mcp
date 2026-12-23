@@ -68,3 +68,89 @@ class QuickReaction(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.ui.allow_first([self.bar], n("row"))
         self.ui.tap.assert_not_called()
+
+    def test_readback_requires_own_selected_chip(self):
+        self.ui.req["ts"] = "1700000000.123456"
+        self.ui.observed_url = "https://demo.slack.com/archives/C12345678/p1700000000123456"
+        self.ui.attest = Mock()
+        self.ui.empty = Mock()
+        self.ui.view = Mock(return_value=[self.bar])
+        for state in (False, None, 1, True):
+            with self.subTest(state=state):
+                self.ui.receipt = None
+                chip = n("chip","eyes emoji, 1 reaction",[n("reaction_count","1")])
+                chip["clickable"] = True
+                if state is not None:
+                    chip["selected"] = state
+                layout = n("reactions_layout","1 reaction",[chip])
+                self.ui.row = Mock(return_value=n("row",children=[layout]))
+                if state is True:
+                    self.assertTrue(self.ui.readback())
+                    self.assertEqual(self.ui.receipt["message_ts"],self.ui.req["ts"])
+                else:
+                    with self.assertRaises(ValueError):
+                        self.ui.readback()
+                    self.assertIsNone(self.ui.receipt)
+        self.ui.tap.assert_not_called()
+
+    def test_first_actor_requires_exact_identity(self):
+        from unittest.mock import patch
+        self.ui.req["ts"] = "1700000000.123456"
+        self.ui.p["first_reaction_handle"] = "demo"
+        self.ui.observed_url = "https://demo.slack.com/archives/C12345678/p1700000000123456"
+        self.ui.attest = Mock()
+        self.ui.reaction_target = Mock(return_value={"clickable": True})
+        for name, handle, count, ok in (("Me (you)","demo",1,True),("Me","demo",1,False),
+                                        ("Me (you)","other",1,False),("Me (you)","demo",2,False)):
+            self.ui.receipt = None
+            actor = dict(name=name,handle=handle)
+            with patch("waydroid_slack_mcp.reader.reactor_details",return_value=dict(
+                    count=count,emoji="eyes",visible_actors=[actor])) as inspect:
+                if ok:
+                    self.assertTrue(self.ui.readback())
+                    self.assertEqual(set(self.ui.receipt),{"message_ts","permalink"})
+                else:
+                    with self.assertRaises(ValueError):
+                        self.ui.readback()
+                    self.assertIsNone(self.ui.receipt)
+                inspect.assert_called_once()
+
+    def test_quick_menu_only_uses_verified_margin_once(self):
+        from unittest.mock import patch
+        from copy import deepcopy
+        from waydroid_slack_mcp.android import walk
+        for case in ("safe", "avatar", "moved", "missing_menu"):
+            with self.subTest(case=case), patch("time.sleep"):
+                d = Channel()
+                d.p = self.ui.p
+                d.req = self.ui.req
+                d.size = self.ui.size
+                d.unlocked = d.empty = Mock()
+                d.foreground = Mock(return_value="com.Slack")
+                d.adb, d.tap = Mock(), Mock()
+                def box(key, x, y, w, h, text="", children=()):
+                    return dict(n(key,text,list(children)),rect=dict(x=x,y=y,width=w,height=h))
+                body = box("msg_text",81,220,670,80,"post")
+                avatar = box("icon",18,200,45,120 if case=="avatar" else 45)
+                row = box("message_layout",0,190,780,145,children=[avatar,body])
+                listing = box("messages_list",0,95,780,619,children=[row])
+                current = deepcopy(listing)
+                if case=="moved":
+                    current["children"][0]["rect"]["y"] += 1
+                d.view = Mock(side_effect=[list(walk([self.bar,listing])),list(walk([self.bar,current]))])
+                d.row = Mock(return_value=row)
+                d.quick_button = Mock(return_value="button")
+                if case=="missing_menu":
+                    d.quick_button.side_effect=ValueError()
+                if case=="safe":
+                    self.assertEqual(d.ready(),"button")
+                    self.assertEqual(d.ready(),"button")
+                else:
+                    with self.assertRaises(ValueError):
+                        d.ready()
+                d.tap.assert_not_called()
+                if case in ("safe","missing_menu"):
+                    d.adb.assert_called_once()
+                else:
+                    d.adb.assert_not_called()
+                    d.quick_button.assert_not_called()

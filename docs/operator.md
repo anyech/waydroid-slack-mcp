@@ -207,3 +207,152 @@ means stored or newly observed evidence is inconsistent or unreadable.
 Do not resubmit, change the grant ID, or remove ledger files. Independently
 check the original target. A legacy completion without a receipt can still
 replay without a link; this is not a fresh device observation.
+
+### Native quote paragraphs
+
+With native=true, start each quoted line with a greater-than sign and one ASCII space. Only plain text is supported inside a quote. Use separate lines for links, mentions and bold headings. Plain native messages without markup are also accepted. Preview the exact markup before approval; changing it changes the digest. The client checks toolbar state, restores normal formatting after a quoted paragraph and matches Android's extra leading space only on quoted lines during readback. A confirmed text receipt alone does not verify visual formatting. Never retry an uncertain submission.
+
+### Visible own-message changes (opt in)
+
+Set WAYDROID_SLACK_MUTATIONS=1 only for a trusted, operator-approved channel session. This does not enable writes in scan-only mode. The default whole-post edit remains separate. For either operation provide channel_id, ts (the target message), thread_ts for a reply, expected_text (without the edited suffix), and attachment_names in visible order. Open the correct channel or thread first. The visible author, editable menu, host, channel, timestamp, parent, text and filenames must match.
+
+- slack_update_message with replacements (one to twenty old/new pairs) patches unique non-overlapping spans in reverse order. Use simple ASCII words, digits, spaces and punctuation (.,()/_-). No crossing a mention or unsupported characters. Select plain spans only: matching text does not prove rich formatting was retained. Inspect the final rendering separately.
+- slack_delete_file requires delete_filename and delete_slack_file=true. This permanently deletes the Slack file, not just the local attachment or one reference. Verify all affected references before approving. A filename is not a stable file ID. Use only for a uniquely identified disposable file.
+  Prefer an independently known `delete_file_id` (F-prefixed). Include it
+  in the preview, approval and reconciliation arguments. This opts into a
+  native Copy link check of the host, ID and filename before reopening
+  the menu. It overwrites the clipboard and rechecks the message and card.
+  Omission preserves legacy filename-only behavior. The dialog does not
+  expose an ID: this is not an atomic conditional delete. On-device, the native link check on a synthetic TXT accepted the
+  independently copied ID and rejected an altered ID. The clipboard was
+  blank after both checks. The message time label was used to verify the
+  source post because its gutter was obstructed. This verified only the
+  file menu helper: no deletion dialog, submit, or full ID-bound deletion
+  was exercised. The full ID-bound workflow has only offline coverage.
+
+Preview the exact operation and issue a separate approval for each change. A timeout or unknown result must never trigger a retry. Inspect the editor if preparation failed. Use slack_reconcile_message with the original arguments and approval to check the pending operation. Portable coverage is offline only.
+
+### Experimental channel creation (offline coverage only)
+
+Keep WAYDROID_SLACK_CREATE_CHANNEL unset for normal use. Setting it to 1
+adds slack_create_channel, which can create a real channel. Never use a
+shared workspace for testing without explicit approval. The operator
+must independently verify the account and workspace; a visible name
+does not prove a stable team ID. Start on the selected workspace screen.
+Set WAYDROID_SLACK_CREATE_CHANNEL_HOST to the exact lowercase Slack host
+(e.g. demo.slack.com) for both --preview and the creating process. The
+operator-supplied host enters the approval digest, not the caller arguments.
+This binds configuration, not the identity of the workspace shown by Android.
+Enterprise workspaces may share a host. Never proceed on ambiguous identity.
+The form checks the exact selected display name before and after locating Next.
+It rejects visible duplicates even across case, compatibility characters,
+format controls and spacing. This cannot detect off-screen duplicates or
+guarantee the selection remains unchanged during the Android gesture.
+Old hostless grants cannot authorize creation or inspection; preserve old
+pending records for manual review and do not submit again.
+Use --preview with the tool envelope and exact workspace, name and
+is_private arguments. The separate approval must use profile.mode
+create_channel, a fresh ID, the matching digest and an integer expires_at.
+No invitations or other arguments are accepted.
+
+For a private request, the tool may select Private once, then rechecks
+the radio state and the native name with its private suffix. It never
+switches a private selection to public. Only matching visibility allows
+an attempt at Create, at most once per approval. Use --preflight-private-channel
+to exercise private selection without creating anything. It requires
+is_private=true. Ordinary --preflight-channel still observes the default
+without selecting a different option. On Android, the private preflight
+matched the name and visibility, cleared the temporary name and returned
+to the selected workspace. No real channel creation was attempted.
+A mismatch before submission can leave a populated form. Inspect it manually.
+If the final UI checks fail before dispatch, the adapter releases only its own
+reservations under lock and returns not_submitted; inspect the form before proceeding.
+After a recorded attempt the result is creation_unknown, not confirmation.
+Dispatch timeouts keep both replay guards. Never retry an uncertain creation.
+Preserve the pending record and independently verify the outcome. Never
+repeat the operation or issue another approval to resolve uncertainty.
+There is not yet a creation receipt or an automatic reconciliation path.
+
+To inspect a pending attempt, disable WAYDROID_SLACK_CREATE_CHANNEL and set
+WAYDROID_SLACK_CHECK_CHANNEL_HOST to the same approved Slack host. Open the candidate
+channel message page with an empty composer and call slack_check_channel_creation
+with the original arguments and original grant. This is a separate observation,
+not another attempt. It checks the pending fingerprint, copies the channel
+link twice (overwriting the Android clipboard), verifies the host, channel name
+and workspace display name, and returns only the channel ID/link and flags.
+An expired creation grant can be used to inspect its recorded attempt, never
+to create again. channel_observed does not prove the channel is new, who
+created it, or that it is public. A visible Private marker in the native
+channel header before and after the verified details round trip can set
+visibility_verified=true for a private request. A conflicting public
+request is rejected. Missing markers mean unknown. This was exercised on
+an existing private channel, not a newly created one. The attempt remains pending. No invitation,
+creation, retry, or completion marker is produced by this check.
+
+New channel attempts also reserve the workspace display name (case-folded)
+and channel name together in a .channel-attempt guard before the click.
+A different grant or privacy setting does not release it. Keep this guard
+with the replay ledger. It cannot retroactively identify attempts from
+older versions, different state directories or renamed workspaces. Do not
+retry an unresolved attempt. The guard is not a channel creation receipt.
+
+Local edits reject replacements whose before/after labels could be identical
+because of the Android edited suffix. Pending, sending, failed or retry
+status labels prevent card verification for edits and file deletion.
+
+New native patch and file-deletion attempts require an explicit integer
+expires_at (Unix seconds) in the operation grant. The adapter checks it
+before binding the device, between keyboard batches and after refreshing
+the final action reference. Expiry can leave an editor or confirmation
+dialog open. Inspect the original attempt; never retry an uncertain click.
+Read-only reconciliation of pending records does not require a fresh grant.
+
+If approval expires during the final target refresh before the first
+send, edit, reaction, pin or schedule long press, the native adapter can
+report not_submitted with approval_expired_check_draft. Only this call's
+unused reservation is released. Inspect the draft. A timeout during the
+gesture or expiry after a scheduling long press retains the pending record.
+Neither a stale channel badge nor an observed channel releases an unresolved
+creation record for transport recovery.
+
+### Query suggestions from Home
+
+With suggestion queries and a target token enabled, set
+WAYDROID_SLACK_QUERY_HOME_WORKSPACE to the exact Home workspace display
+name to opt in to from_home=true on slack_query_suggestions. The adapter
+checks the selected tab and workspace, opens Search, and requires an empty
+field. It does not submit the query or select a conversation. After a
+successful lookup it clears only its own query, hides the keyboard and
+checks the original Home workspace before releasing results. Navigation
+may affect search history. On failure inspect the current screen; an
+occupied field is not cleared and Search may remain open. A display name
+does not establish a stable workspace ID. Android acceptance covered a
+channel suggestion and a people-prefix query with two distinct handles.
+An incorrect workspace returned no candidates. Neither result is a
+workspace-wide people or channel inventory.
+
+### Open the current account profile from Home
+
+With WAYDROID_SLACK_PROFILE_NAME set to the exact profile header name,
+optionally set WAYDROID_SLACK_PROFILE_HOME to a JSON object such as
+`{"workspace":"Demo","account":"Alex"}`. The account is the exact
+displayed name in the Home user menu, which can differ from the header.
+Call slack_read_visible_profile with from_home=true. This navigates to the
+current account's profile and returns to Home on success. It checks for
+the Edit profile button but never taps it. Results are withheld if the
+workspace or account changes. Inspect the current screen on failure.
+This is not a stable ID, and cannot authorize a send. Android tests
+matched the current account and rejected a different menu name.
+
+### Optional Work email check
+
+Set WAYDROID_SLACK_PROFILE_EMAIL_SHA256 to the lowercase SHA-256 hex
+digest of the exact displayed Work address encoded in UTF-8. Treat
+the digest as sensitive: it is not anonymization. Do not publish it.
+With this setting slack_read_visible_profile requires one matching
+visible Work email in Contact Information. The Home path can scroll
+the profile once. A mismatch withholds the profile. The response adds
+work_email_verified=true, not the address or digest. The tool does
+not search by email or establish a stable Slack user ID. On Android,
+a digest calibrated from the current self profile matched again on
+reopening from Home; a different digest failed on the open profile.

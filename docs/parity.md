@@ -10,7 +10,10 @@ The adapter uses the Android app, not Slack API tokens or server receipts.
   Pacific delivery was observed on Android; Eastern, Central and Mountain
   have offline tests only. Opt-in next-day selection within the same month
   reached the Tomorrow confirmation screen, not a verified booking or delivery.
-  No channel creation or guaranteed delivery.
+  Delivery is not guaranteed. Native quote rendering and direct confirmation
+  were observed on a separate deployment candidate. The portable adapter
+  has offline tests for quotes, selective edits and permanent file deletion.
+  A file deletion can affect all references, not just the target message.
 - **Preview:** local formatting and mention ID preview (not identity verification). Optional native plain-text staging, no confirmed server-side draft persistence.
 - **Files:** local byte staging is not a private server upload. Native
   delivery supports up to four calibrated attachments with a message.
@@ -23,16 +26,26 @@ The adapter uses the Android app, not Slack API tokens or server receipts.
 - **Search:** Android channel-scoped date search, zero matches, overlapping
   result pages and two recent post links were exercised. Workspace-wide
   searches remain simulated. Linked channel search can resume on the last
-  results screen. Two-process continuation and stale-screen rejection have
-  synthetic coverage only. Visible results can omit clipped rows.
+  results screen. On Android two clients returned two then one new hit;
+  a third rejected the stale checkpoint. One four-hit viewport included
+  a day-relative reply verified against a prior link and displayed-body
+  digest. This is not discovery for unknown relative-time messages.
+  Visible results can omit clipped rows.
 - **Channels:** on Android, an exact suggestion led to a test channel whose
   ID was discovered without prefilling it. The adapter compared two copies
   of the native link and checked the displayed workspace and channel name.
   This can change read state before verification. Suggestions alone are not
   identity evidence. Home scrolling exposed overlapping private unread names,
   not stable IDs or an inventory of joined and archived conversations.
+- **Channel creation:** a private preflight selected Private and returned
+  without submitting. Only simulated clients attempted Create. An existing
+  private channel passed identity and visibility checks, which do not
+  prove who created it. No invitations or verified creation receipts.
 - **People and profiles:** a self handle, partial name and later name token
-  matched in autocomplete. The open self profile exposed the display name,
+  matched in autocomplete. A Home-originated Android people query returned
+  two distinct handles matching the configured prefix and returned to the
+  same workspace. A wrong-workspace control returned no personal data.
+  The open self profile exposed the display name,
   job title and presence. No stable ID, email lookup, complete custom fields
   or multi-person identity proof. A display name cannot authorize a send.
 - **Channel members:** the header and member count agreed for a private
@@ -44,8 +57,14 @@ The adapter uses the Android app, not Slack API tokens or server receipts.
   not workspace-wide completeness. See [operator options](../README.md#visible-custom-emoji-labels-optional).
 - **Reactions and pins:** one actor and two different emoji tabs were
   verified, not complete multi-user coverage. See pin restrictions below.
-- **Other surfaces:** no full Canvas, Lists, To-do or Salesforce parity.
-  Local date validation and rendering do not create or update Slack tasks.
+- **Lists:** Files showed a List card and the New List option. No list
+  was opened or created. List fields, items, updates and sharing remain
+  unverified. A title or type icon is not a stable list identity.
+- **To-dos:** the native Added by you count and visible file-card count
+  were observed without returning task names. The empty custom editor and
+  the displayed reminder minute were checked, including a one-minute
+  mismatch. No complete task inventory or native create/update verification.
+- **Other surfaces:** no full Canvas or Salesforce parity.
 
 Verification: run the unittest suite and acceptance scripts with uv. Synthetic
 screens exercise the contract; they cannot establish compatibility with a
@@ -202,8 +221,17 @@ One device check verified all four button identities without tapping.
 No custom emoji directory was opened. A subsequent native calibration on a verified own test post used the
 candidate shortcut selector for +1, observed exactly one
 `+1 emoji, 1 reaction` chip and restored the original no-reaction state.
-This was not an end-to-end MCP grant/receipt test. An uncertain result
-must not be retried.
+Default receipt verification requires an explicitly selected chip. On the
+tested Android build an own eyes reaction had no simplified selected field
+and the raw flag was false. For a solo private first reaction only, the
+operator may set profile.first_reaction_handle to the exact native secondary
+label. This opts into opening the reaction sheet by long press, checking one
+actor with that handle and the exact author plus ' (you)', then verifying the
+count and original permalink again. The receipt does not expose actor data.
+A device readback rejected a different handle and matched a handle calibrated
+from the same sheet in a prior observation. The test reaction was removed and
+zero reactions rechecked. This is not an independent stable user ID check or
+an end-to-end MCP approval test. Never retry an uncertain reaction.
 
 ### Batch reaction detail calibration
 
@@ -440,3 +468,119 @@ its tab container's top as the lower cutoff. A manual browse found more
 private unread rows and also rows marked only unread. The latter cannot
 be classified as public channels or direct messages from that label.
 Visible names alone do not establish membership or directory coverage.
+
+### Channel edit entry and cancellation
+
+On a synthetic own post in a solo private channel, the native adapter
+verified the permalink and empty composer, long-pressed the message gutter,
+checked the copy and edit actions, and opened Edit message. Two reads of
+the focused editor matched all 55 characters. After Cancel, the composer
+was empty and the original body and permalink matched. No text was filled
+or saved. This validates the entry and cancellation only, not an approved
+MCP update, rich-text preservation on save, or a thread reply edit.
+
+### Pin action menu
+
+On a synthetic own post in a solo private channel, the native adapter
+verified the permalink, opened the message menu from the verified gutter,
+and found Pin to conversation under More actions. It exited without
+selecting the action and rechecked the empty composer and permalink.
+This checks menu navigation, not an MCP pin/unpin round trip.
+
+A later native adapter test confirmed the pin marker and inverse action on
+the same permalink. Unpin was dispatched once and the marker disappeared,
+but the subsequent long press opened a profile instead of a message menu.
+The initial unpin readback was inconclusive; no second toggle was issued. The adapter
+now rejects a profile surface even if stale menu labels remain visible
+(message_menu_opened_profile). This guard has offline coverage only.
+
+A later, independent native unpin reconciliation matched the original
+permalink, absent pin marker and Pin to conversation menu item. A long
+press on the non-clickable message_time child beside the author opened
+the correct menu on this post. The accessibility bounds alone did not
+explain the avatar hit. This was a read-only follow-up, not a new toggle
+or a test of the complete MCP grant flow.
+
+### Short attachment post menu
+
+Pin and local mutation paths share a channel card menu helper. On a solo
+test channel, an existing short TXT post had insufficient avatar gutter.
+The helper used its verified time label, confirmed the expected native
+message timestamp and found the same card after copying the link. This
+read-only check did not enter the file menu or test permanent deletion.
+
+### File result dates
+
+The native Files tab can display both relative labels and English dates
+with a year on one screen. An independent stdio client read the visible
+HTML and TXT rows together after the date parser fix. The selected tab
+reported three results; two file rows were identified. A follow-up identified the third result as a Canvas.
+An eight-screen request returned one page with two file rows and one
+visible Canvas count, without returning the Canvas title. This is not evidence of full coverage. Full-date TXT
+preview parsing was tested offline only.
+
+### Named PDF post
+
+The standalone stdio file identity tool matched the PDF filename, file ID,
+file link and exact channel post link on a synthetic one-page PDF. No file
+content was returned. The original send was unknown. A separate native
+reconciliation of that same attempt matched its timestamp after using
+the time label for short attachment captions. No resend was performed.
+This does not establish first-attempt confirmation or download fidelity.
+
+### Markdown channel post
+
+Slack displayed an uploaded Markdown file as an inline snippet without a
+filename field. The native file menu provided the exact name and link.
+An independent stdio call verified the file ID and original post link,
+without returning text. The initial send was unknown; reconciliation
+confirmed the original attempt without resending. First-call confirmation
+for this layout remains unverified.
+
+### PNG channel post
+
+The native composer represented the file as a Photo preview with a
+Remove photo button. The posted image had a clickable file frame with
+an Open image label, not a separate filename control. An independent
+stdio client verified the PNG ID, filename, file link and source post.
+The first actual submission returned unknown. The updated adapter
+confirmed that same pending record without resending. This does not
+verify first-call confirmation, download fidelity or arbitrary images.
+
+### Two HTML attachments on one post
+
+In a solo private channel, a synthetic post with two distinct HTML
+files returned confirmed on its first submission. A separate MCP stdio
+client requested the two files in reverse display order. Both names
+mapped to distinct IDs, matching individual native file-link checks.
+The history attachment entries exposed only filename and file_id.
+This does not validate four files, split cards, or multi-member channels.
+
+### People directory discovery on Android
+
+[Slack's mobile directory instructions](https://slack.com/help/articles/360003534892-Browse-people-and-user-groups-in-Slack)
+describe Search → Browse People → a profile. On the tested account, with
+the keyboard hidden and the search field empty, neither the simplified
+nor raw accessibility tree exposed Browse People on the landing screen.
+Three bounded scrolls also showed no such entry. Recent searches and
+user suggestions are not a directory. This observation does not prove
+absence on other app versions, accounts or layouts.
+
+[Slack's member profile link guidance](https://slack.com/help/articles/360003827751-Create-a-link-to-a-members-profile)
+describes Copy member ID in a profile's More menu. That operation has not
+been verified on the tested Android client. Never infer a message author's
+ID from a file URL: a file can be shared by someone other than its creator.
+Keep user_id null when no direct member evidence is available.
+
+### Email autocomplete and inconclusive searches
+
+The current self profile exposed a Work email, but entering that exact
+address in the native search autocomplete did not expose a verifiable
+person row. A delayed check still showed only a generic suggestion.
+No global search was submitted. This does not establish absence from the
+directory. The profile digest check is not an email lookup.
+
+A separate Android stdio check using an unmatched synthetic channel name
+returned suggestions_unverified after clearing the tool's query and
+returning to the same Home workspace. If the field has been replaced,
+the tool must not clear it or navigate away.

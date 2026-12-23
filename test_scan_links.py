@@ -29,6 +29,20 @@ class Links(unittest.TestCase):
         return reader.scan(self.device, "demo", len(links), thread=thread,
                            target=BASE + ("/p1700000000000001" if thread else ""))
 
+    def test_reusable_search_evidence(self, sleep):
+        import hashlib
+        body = "标题\n 引用行\n"
+        self.device.view.return_value = screen(body)
+        result = self.scan([A, B, B])
+        pins = [row["known_message"] for page in result["pages"] for row in page]
+        self.assertEqual(pins, [
+            {"permalink":url, "body_sha256":hashlib.sha256(body.encode()).hexdigest()}
+            for url in (A, B)])
+        reply = self.scan([A + QUERY], True)["pages"][0][0]
+        self.assertEqual(reply["known_message"]["permalink"], A + QUERY)
+        plain = reader.scan(self.device, "demo", 1, thread=True)
+        self.assertNotIn("known_message", plain["pages"][0][0])
+
     def test_identical_text(self, sleep):
         result = self.scan([A, B, B])
         self.assertEqual([p[0]["ts"] for p in result["pages"]],
@@ -152,6 +166,87 @@ class Links(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.scan([A.replace("demo.", "other.")])
         self.assertIs(self.device.p, original)
+
+    def test_multiple_attachment_targets(self, sleep):
+        targets=[dict(channel="demo",author="Alex",filename="same.pdf",permalink=p) for p in (B,A)]
+        def identify(device, item):
+            return dict(item,file_id="F12345678" if item["permalink"]==A else "F12345679",text="private")
+        self.device.copy_message_url.side_effect=[A,B]
+        with patch.object(reader,"file_identity",side_effect=identify):
+            result=reader.scan(self.device,"demo",2,target=BASE,file_profile=targets)
+        self.assertEqual([p[0]["attachment"] for p in result["pages"]],[
+            dict(filename="same.pdf",file_id="F12345678"),dict(filename="same.pdf",file_id="F12345679")])
+        self.assertNotIn("private",str(result))
+
+    def test_multiple_attachment_targets_invalid(self,sleep):
+        connection=self.enterContext(patch.object(reader,"open_device",side_effect=AssertionError("device opened")))
+        p=dict(channel="demo",author="Alex",filename="same.pdf",permalink=A)
+        for profiles in ([],[p,p],[p,dict(p,permalink=B,channel="other")],
+                         [p,dict(p,permalink=B.replace("demo.","other."))],[p,dict(p,permalink=B+"?x")]):
+            with self.assertRaises(ValueError):
+                reader.read("demo","",limit=1,target=BASE,file_profile=profiles)
+
+    def test_same_post_files(self,sleep):
+        targets=[dict(channel="demo",author="Alex",filename=f,permalink=A) for f in ("a.pdf","b.html")]
+        self.device.copy_message_url.return_value=A
+        def scan():
+            return reader.scan(self.device,"demo",1,target=BASE,file_profile=targets)["pages"][0][0]
+        values=[dict(t,file_id="F1234567"+str(i)) for i,t in enumerate(targets)]
+        with patch.object(reader,"file_identity",side_effect=values):
+            row=scan()
+        self.assertEqual(row["attachments"],[dict(filename=t["filename"],file_id=t["file_id"]) for t in values])
+        self.assertNotIn("attachment",row)
+        with patch.object(reader,"file_identity",side_effect=[values[0],dict(values[1],file_id=values[0]["file_id"])]):
+            with self.assertRaises(ValueError):
+                scan()
+        with patch.object(reader,"file_identity",side_effect=values+[values[0],dict(values[1],file_id="F99999999")]):
+            with self.assertRaises(ValueError):
+                reader.scan(self.device,"demo",2,target=BASE,file_profile=targets)
+        for group in ([targets[0],dict(targets[1],author="Other")],
+                      [dict(targets[0],filename=f"{i}.pdf") for i in range(5)]):
+            with self.assertRaises(ValueError):
+                reader.scan_file_targets(group,"demo",BASE,False,None)
+
+    def test_same_post_sibling_replaced_during_lookup(self,sleep):
+        from test_channel import n
+        from copy import deepcopy
+        targets=[dict(channel="demo",author="Alex",filename=f,permalink=A) for f in ("a.pdf","b.html")]
+        nodes=screen("same")
+        nodes[2]["children"][0]["children"].extend([n("file_name",t["filename"]) for t in targets])
+        self.device.view.return_value=nodes
+        self.device.copy_message_url.return_value=A
+        def identify(device,item):
+            if item["filename"]=="b.html":
+                changed=deepcopy(nodes)
+                changed[2]["children"][0]["children"][-2]["text"]="other.pdf"
+                device.view.return_value=changed
+            return dict(item,file_id="F12345678" if item["filename"]=="a.pdf" else "F12345679")
+        with patch.object(reader,"file_identity",side_effect=identify), self.assertRaises(ValueError):
+            reader.scan(self.device,"demo",1,target=BASE,file_profile=targets)
+
+    def test_thread_file_binding(self, sleep):
+        root=BASE+"/p1700000000000001"
+        item=dict(channel="demo",author="Alex",filename="demo.html",permalink=A+QUERY)
+        self.device.view.return_value=screen("same",thread=True)
+        self.device.copy_message_url.return_value=A+QUERY
+        info=dict(item,file_id="F12345678",text="private")
+        with patch.object(reader,"file_identity",return_value=info) as lookup:
+            result=reader.scan(self.device,"demo",1,thread=True,target=root,file_profile=[item])
+            row=result["pages"][0][0]
+            self.assertEqual(row["thread_ts"],ROOT)
+            self.assertEqual(row["attachment"],{"filename":"demo.html","file_id":"F12345678"})
+            self.assertNotIn("private",str(result))
+            lookup.assert_called_once_with(self.device,item)
+            lookup.reset_mock()
+            self.device.copy_message_url.return_value=B+QUERY
+            reader.scan(self.device,"demo",1,thread=True,target=root,file_profile=[item])
+            lookup.assert_not_called()
+        with patch.object(reader,"open_device") as connect:
+            for url in (A,root+QUERY,A+QUERY.replace(ROOT,"1699999999.123456"),
+                        A+QUERY[:-1]+"9",A.replace("demo.","other.")+QUERY):
+                with self.assertRaises(ValueError):
+                    reader.read("demo","",thread=True,limit=1,target=root,file_profile=[dict(item,permalink=url)])
+            connect.assert_not_called()
 
     def test_file_binding(self, sleep):
         profile = dict(channel="demo",author="Alex",filename="demo.txt",permalink=A,

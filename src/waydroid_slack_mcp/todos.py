@@ -122,3 +122,16 @@ def render_pages(pages, timezone, now):
             lines.append(f"- {overdue}{status} · {when} · {text}")
     require(not expected)
     return "\n".join(lines) or "No to-dos."
+
+
+def reminder_time(day, clock, selected, zone_name):
+    """Validate English form labels against the checked calendar day, not today's year."""
+    date = datetime.strptime(selected.removeprefix("Today, "), "%A, %B %d, %Y")
+    require(selected.removeprefix("Today, ") == date.strftime("%A, %B ") + str(date.day) + date.strftime(", %Y"))
+    require(day.removesuffix("\ufffd") == date.strftime("%a, %b ") + str(date.day))
+    value = clock.removesuffix("\ufffd")
+    require(re.fullmatch(r"(?:[1-9]|1[012]):[0-5][0-9] [AP]M", value))
+    local = datetime.strptime(date.strftime("%Y-%m-%d ") + value, "%Y-%m-%d %I:%M %p")
+    zone = ZoneInfo(zone_name)
+    stamp = seconds(local.strftime("%Y-%m-%d %H:%M:%S"),zone,1)
+    return datetime.fromtimestamp(stamp,zone).isoformat(timespec="minutes")

@@ -44,6 +44,10 @@ async def linked(root):
     name = "slack_search_messages"
     async with stdio_client(params) as streams, ClientSession(*streams) as client:
         await client.initialize()
+        pins = [dict(permalink=BASE+"/p1700000000000009",body_sha256="b"*64)]
+        invalid = await client.call_tool(name, dict(query=args["query"],known_messages=pins))
+        assert invalid.structuredContent["reason"] == "invalid_scan_options"
+        args["known_messages"] = pins
         first = (await client.call_tool(name, args)).structuredContent
         assert first["pages"][0][0]["ts"] == "1700000000.000001"
         args["cursor"] = first["next_cursor"]
@@ -51,6 +55,8 @@ async def linked(root):
         await client.initialize()
         denied = await client.call_tool(name, dict(args, include_links=False))
         assert denied.structuredContent["reason"] == "invalid_scan_options"
+        stale = await client.call_tool(name, {k:v for k,v in args.items() if k!="known_messages"})
+        assert stale.structuredContent["reason"] == "stale_cursor"
         second = (await client.call_tool(name, args)).structuredContent
         assert second["pages"][0][0]["ts"] == "1700000000.000002"
         assert second["search_coverage"]["verified"] == 1 and second["gap_detected"]

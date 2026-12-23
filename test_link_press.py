@@ -322,3 +322,72 @@ class NativeParentMenu(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     d.thread_link(frame(True))
                 d.tap.assert_not_called()
+
+@patch("time.sleep")
+class PlainChannelEdit(unittest.TestCase):
+    def test_editor_requires_safe_margin_and_real_menu(self, _):
+        for case in ("ready", "delayed", "blocked", "label_only"):
+            with self.subTest(case=case):
+                fixture = LinkPress()
+                fixture.setUp()
+                d = fixture.d
+                if case == "blocked":
+                    fixture.row["children"].append(node("avatar",10,180,62,110))
+                fixture.row["children"].append(node("name",81,120,120,22,"Me"))
+                d.p = dict(anchor=fixture.body["text"],author="Me")
+                d.req = dict(ts="1700000000.000001",text="replacement")
+                d.bind = d.attest = d.empty = d.header = d.ready = Mock()
+                d.chips = Mock(return_value=[])
+                d.row = Mock(return_value=fixture.row)
+                edit = dict(node("title",80,220,200,32,"Edit message"),clickable=True)
+                copy = node("title",80,270,200,32,"Copy link to message")
+                nodes = d.view.return_value
+                menu = [edit] if case=="label_only" else [edit,copy]
+                d.view.side_effect = [nodes,nodes,nodes]+([[]] if case=="delayed" else [])+[menu]*8
+                d.field = Mock(side_effect=[dict(text="")]+[dict(text=d.p["anchor"],focused=True)]*2)
+                d.fill = Mock()
+                if case in ("ready","delayed"):
+                    self.assertTrue(d.prepare(d.req,d.p,{}))
+                    d.tap.assert_called_once_with(edit)
+                    d.fill.assert_called_once_with("replacement")
+                else:
+                    with self.assertRaises(ValueError):
+                        d.prepare(d.req,d.p,{})
+                    d.tap.assert_not_called()
+                    d.fill.assert_not_called()
+                if case=="blocked":
+                    d.adb.assert_not_called()
+                else:
+                    d.adb.assert_called_once_with("shell","input swipe 40 235 40 235 700")
+
+class ProfileInsteadOfMenu(unittest.TestCase):
+    def test_profile_blocks_stale_actions(self):
+        from waydroid_slack_mcp.core import verification_detail
+        d = Channel()
+        d.foreground = Mock(return_value="com.Slack")
+        d.view = Mock(return_value=[{"identifier":"com.Slack:id/profile_recyclerView"},
+                                    {"text":"Copy link to message"},{"text":"Edit message"}])
+        d.tap = d.back = d.copy_link = Mock()
+        with self.assertRaises(ValueError):
+            d.copy_message_url(True)
+        self.assertEqual(d.issue,"message_menu_opened_profile")
+        self.assertEqual(verification_detail(d),{"verify_stage":"message_menu_opened_profile"})
+        d.view.assert_called_once()
+        d.tap.assert_not_called()
+class ShortAttachmentReceipt(unittest.TestCase):
+    def test_short_file_caption_uses_timestamp(self):
+        d=Channel()
+        d.size=(780,838)
+        d.tap,d.adb=Mock(),Mock()
+        author=node("name",81,279,97,27,"Me")
+        clock=dict(node("message_time",188,281,61,23,"12:00"),ref="@e7")
+        row=node("message_layout",0,274,780,143,children=[
+            node("icon",18,284,45,45),node("header_container",81,279,182,27,children=[author,clock]),
+            node("msg_text",81,306,681,25,"test"),node("file_preview_view",81,340,450,73,
+                children=[node("file_name",149,354,130,22,"test.pdf")])])
+        listing=node("messages_list",0,95,780,619,children=[row])
+        d.req=dict(text="test",files=["test.pdf"])
+        d.view=Mock(return_value=[listing])
+        d.press_parent([listing],row)
+        d.tap.assert_called_once_with(clock,True)
+        d.adb.assert_not_called()

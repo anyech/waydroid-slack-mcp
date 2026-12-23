@@ -6,9 +6,24 @@ from urllib.parse import urlsplit
 
 
 def parse(text, headings=False):
-    parts = []
     if re.search(r"[\x00-\x09\x0b-\x1f\x7f\u202a-\u202e\u2066-\u2069]", text):
         raise ValueError()
+    if not text.strip():
+        raise ValueError("empty_message")
+    if re.search(r"(?m)^> ", text):
+        # Keep the paragraph separator with the quote so formatting is
+        # switched off on the *next* line, not on the quoted paragraph.
+        parts = []
+        for index, block in enumerate(re.split(r"(?m)(^> [^\n]*(?:\n|$))", text)):
+            if index % 2:
+                content = block[2:]
+                if not content.strip() or any(c in content for c in "<>@"):
+                    raise ValueError("unsupported_quote")
+                parts.append(("quote", content, ""))
+            elif block:
+                parts.extend(parse(block, headings) if block.strip() else [("text",block,"")])
+        return parts
+    parts = []
     for item in re.findall(r"<[^<>]*>|[^<>]+|[<>]", text):
         if not item.startswith("<") and ">" not in item and "@" not in item:
             if not headings:
@@ -39,8 +54,6 @@ def parse(text, headings=False):
             if not re.fullmatch(r"[A-Za-z0-9.-]+", url.netloc) or not url.hostname:
                 raise ValueError()
             parts.append(("link", title, target))
-    if not any(k != "text" for k, _, _ in parts):
-        raise ValueError()
     for i, (kind, title, _) in enumerate(parts):
         if kind == "mention":
             if not re.fullmatch(r"@[a-z0-9_.-]+", title):
@@ -52,8 +65,6 @@ def parse(text, headings=False):
         if kind == "link" and len(title) < 2:
             raise ValueError()
     if headings:
-        if not any(k == "heading" for k, _, _ in parts):
-            raise ValueError()
         for i, (kind, title, _) in enumerate(parts):
             if kind == "heading" and (
                 not title.strip()
@@ -96,10 +107,20 @@ class NativeComposer:
 
         return one(n for n in nodes if match(n))
 
+    def editor_value(self, field):
+        # Android exposes one U+0020 at the start of each quoted paragraph.
+        # Strip only an observed marker at an explicitly toggled location.
+        from .android import require
+        value = field["text"]
+        for pos in getattr(self, "quote_offsets", ()):
+            require(value[pos:pos+1] == " " and (pos == 0 or value[pos-1] == "\n"))
+            value = value[:pos] + value[pos+1:]
+        return value
+
     def check_native(self, field):
         if "native" in self.req and (
             getattr(self, "native_proof", None) != self.req["native"]
-            or field.get("text") != self.req["text"]
+            or self.editor_value(field) != self.req["text"]
         ):
             raise ValueError("missing composition evidence")
 
@@ -107,7 +128,7 @@ class NativeComposer:
         from .android import require
 
         e = self.field(self.composer_view())
-        require(e.get("text") == expected)
+        require(self.editor_value(e) == expected)
         return e
 
     def action(self, title):
@@ -240,12 +261,12 @@ class NativeComposer:
             field = control(nodes, "message_input_field")
             require(
                 not field.get("focused")
-                and field.get("text") == expected
+                and self.editor_value(field) == expected
                 and self.visible(field)
             )
             self.tap(field)
             nodes = self.composer_view()
-            require(control(nodes, "message_input_field").get("text") == expected)
+            require(self.editor_value(control(nodes, "message_input_field")) == expected)
             self.broadcast(nodes)
         return nodes
 
@@ -278,7 +299,7 @@ class NativeComposer:
         time.sleep(1)
         u = self.expand_link_editor(self.view(), expected)
         if any(label(n) == "Remove unfurl" for n in u):
-            require(control(u, "message_input_field")["text"] == expected)
+            require(self.editor_value(control(u, "message_input_field")) == expected)
             if self.req.get("thread_ts"):
                 self.broadcast(u)
             self.tap(exact(u, "Remove unfurl"))
@@ -302,6 +323,41 @@ class NativeComposer:
         require(self.editor(expected).get("focused"))
         self.adb("shell", "input keycombination KEYCODE_CTRL_LEFT KEYCODE_MOVE_END")
         time.sleep(0.3)
+
+    def insert_quote(self, text):
+        from .android import label, one, require
+
+        name = "Quote text formatting"
+        if any(label(n) == "Show formatting" for n in self.view()):
+            self.action("Show formatting")
+
+        def state():
+            node = one(n for n in self.view() if label(n) in (name, "Selected, " + name)
+                       and self.visible(n) and n.get("enabled", True)
+                       and n.get("clickable") is not False)
+            return node, label(node) != name
+
+        def change(selected):
+            node, active = state()
+            require(active != selected and state() == (node, active))
+            self.tap(node)
+            require(state()[1] == selected)
+
+        require(not self.prefix or self.prefix.endswith("\n"))
+        change(True)
+        self.quote_offsets.append(len(self.prefix))
+        body = text.removesuffix("\n")
+        self.append_text(body)
+        self.prefix += body
+        require(self.editor(self.prefix).get("focused") and state()[1])
+        if text.endswith("\n"):
+            self.append_text("\n")
+            self.prefix += "\n"
+            require(self.editor(self.prefix).get("focused"))
+            if state()[1]:
+                change(False)
+            require(not state()[1])
+        self.action("Dismiss formatting toolbar")
 
     def insert_heading(self, title):
         from .android import label, one, require
@@ -335,6 +391,7 @@ class NativeComposer:
         from .android import label, require
 
         self.native_proof = None
+        self.quote_offsets = []
         parts = parse(self.req["native"], self.req.get("bold_headings", False))
         require(
             (not self.req.get("ts") or self.p.get("replace_plain") is True)
@@ -357,7 +414,9 @@ class NativeComposer:
             ):
                 title = title[1:]  # Reuse exactly one automatic space.
             require(self.editor(self.prefix).get("focused"))
-            if kind == "heading":
+            if kind == "quote":
+                self.insert_quote(title)
+            elif kind == "heading":
                 self.insert_heading(title)
                 self.prefix += title
             elif kind == "text":

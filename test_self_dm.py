@@ -89,3 +89,16 @@ class UntaggedSelfHeader(unittest.TestCase):
         rect["y"] = 101
         with self.assertRaises(ValueError):
             ui.header([root, listing])
+
+class PhotoDraft(unittest.TestCase):
+    def test_png_card(self):
+        from waydroid_slack_mcp.android import SelfDM
+        d=SelfDM()
+        photo=dict(label="Photo preview test.png",type="android.view.View",clickable=True)
+        remove=dict(label="Remove photo",type="android.widget.Button",clickable=True)
+        self.assertEqual(d.chips([photo,remove]),["test.png"])
+        for bad in ([photo],[photo,dict(remove,label="Remove file")],
+                    [dict(photo,type="android.widget.TextView"),remove],
+                    [dict(photo,label="Photo preview other.pdf"),remove]):
+            with self.assertRaises(ValueError):
+                d.chips(bad)

@@ -317,3 +317,24 @@ class SearchNavigation(unittest.TestCase):
         self.assertNotIsInstance(failure.exception, reader.SearchFieldOccupied)
         self.ui.fill.assert_not_called()
         self.ui.tap.assert_not_called()
+
+
+class PrivateEvidence(unittest.TestCase):
+    def test_visible_private_before_and_after(self):
+        device=Channel()
+        device.size=(780,838)
+        device.tap=Mock()
+        def frame(x=1):
+            icon=n("icon","Private")
+            icon["rect"]["x"]=x
+            bar=dict(n("",children=[icon,n("name","demo"),n("count","1 member")]),
+                     identifier=None,type="android.view.View",clickable=True)
+            root=dict(n("",children=[bar]),identifier="android:id/content")
+            listing=n("messages_list")
+            listing["rect"]["y"]=96
+            return list(walk([root,listing,n("message_input_field")]))
+        device.view=Mock(side_effect=[frame(),frame(900),frame()])
+        self.assertTrue(reader.open_details_panel(device,"demo"))
+        device.back=Mock()
+        self.assertIsNone(reader.restore_details_channel(device,"demo"))
+        self.assertTrue(reader.restore_details_channel(device,"demo"))

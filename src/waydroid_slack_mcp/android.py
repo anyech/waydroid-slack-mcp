@@ -9,8 +9,8 @@ import tempfile
 import time
 from pathlib import Path
 
-from .core import sha
-from .native_format import NativeComposer
+from .core import ExpiredBeforeFirstGesture, sha
+from .native_format import NativeComposer, parse
 from .runtime_support import ensure_session, mobilecli
 
 SLACK = "com.Slack"
@@ -25,6 +25,26 @@ def url_body(node):
         and re.search(r"https?://", label(n), re.I)
         for n in walk([node])
     )
+
+
+def guarded_tap(ui, button, deadline, *, long=False, validate=None, first=False):
+    """Revalidate after the potentially slow accessibility refresh, for this gesture only."""
+    def check():
+        if deadline is not None and time.time() >= deadline:
+            if first:
+                raise ExpiredBeforeFirstGesture()
+            raise ValueError("approval_expired")
+        if validate is not None:
+            validate()
+
+    ui._before_dispatch = check
+    try:
+        if long:
+            ui.tap(button, True)
+        else:
+            ui.tap(button)
+    finally:
+        ui._before_dispatch = None
 
 
 class NoSafeMargin(ValueError):
@@ -404,6 +424,9 @@ class Android:
 
     def tap(self, n, long=False, package=SLACK):
         ref = self.check_tap_target(n, package)
+        check = getattr(self, "_before_dispatch", None)
+        if check is not None:
+            check()
         self._dispatch_tap(ref, long)
 
     def _dispatch_tap(self, ref, long=False):
@@ -523,7 +546,7 @@ class Android:
         )
         nodes = self.view()
         editor = self.field(nodes)
-        require(editor["text"] == self.req["text"])
+        require(NativeComposer.editor_value(self, editor) == self.req["text"])
         if "native" in self.req:
             self.check_native(editor)
         self.tap(self.button(nodes, "add", "Attachments"))
@@ -610,7 +633,7 @@ class Android:
             return self.reaction_target(False)
         nodes = self.view()
         editor = self.field(nodes)
-        require(editor["text"] == self.req["text"])
+        require(NativeComposer.editor_value(self, editor) == self.req["text"])
         if "native" in self.req:
             self.check_native(editor)
         require(self.chips(nodes) == self.req.get("files", []))
@@ -667,7 +690,7 @@ class Android:
         require(deadline is None or time.time() < deadline)
         button = self.ready()
         require(deadline is None or time.time() < deadline)
-        self.tap(button)
+        guarded_tap(self, button, deadline, first=True)
 
     def verify(self):
         time.sleep(1)
@@ -736,6 +759,14 @@ class Android:
         require(n.get("checkable") is True and n.get("checked") is False)
 
 
+def png_frame(parts, name):
+    frame = control(parts, "file_frame_layout")
+    require(frame.get("clickable") and label(frame) == "Open image: " + name + ".")
+    image = control(walk([frame]), "image_preview_view")
+    control(walk([image]), "image_preview")
+    return frame
+
+
 def control(nodes, key):
     return one(n for n in nodes if n.get("identifier") == "com.Slack:id/" + key)
 
@@ -776,6 +807,29 @@ class SelfDM(NativeComposer, Android):
                 x.get("identifier") == "com.Slack:id/message_details_toolbar" for x in u
             )
         )
+
+    def press_card_menu(self, row, u, list_id):
+        parts = list(walk([row]))
+        if list_id != "messages_list" or not any(
+            n.get("identifier") == "com.Slack:id/message_time" for n in parts
+        ):
+            return self.press_message(row, u, list_id)
+        require(row.get("identifier") == "com.Slack:id/message_layout")
+        listing = control(u, "messages_list")
+        require(any(child is row for child in listing["children"]))
+        header = control(parts, "header_container")
+        clock = control(parts, "message_time")
+        author = control(parts, "name")
+        body = control(parts, "msg_text")
+        require(header["children"] == [author, clock] and not header.get("clickable"))
+        require(not clock.get("clickable") and clock.get("enabled", True) and clock.get("ref"))
+        require(label(clock).strip() and viewport(self, listing)(clock)
+                and viewport(self, row)(clock) and viewport(self, header)(clock))
+        rect = clock["rect"]
+        require(author["rect"]["x"] + author["rect"]["width"] < rect["x"])
+        require(rect["y"] + rect["height"] <= body["rect"]["y"])
+        require(control(self.view(), "messages_list") == listing)
+        self.tap(clock, True)
 
     def press_message(self, node, nodes, list_id):
         self.issue = "message_margin_unavailable"
@@ -850,6 +904,21 @@ class SelfDM(NativeComposer, Android):
         if getattr(self, "scan_parent_margin", False):
             body = control(walk([row]), "msg_text")
             return press_for_link(self, control(u, "messages_list"), body, require_margin=True)
+        req = getattr(self, "req", {})
+        if req.get("files") and not req.get("thread_ts"):
+            parts = list(walk([row]))
+            names = [label(n) for n in parts if n.get("identifier") == "com.Slack:id/file_name"]
+            if not names and len(req["files"]) == 1 and req["files"][0].endswith(".png"):
+                if any(n.get("identifier") == "com.Slack:id/file_frame_layout"
+                       and label(n) == "Open image: " + req["files"][0] + "." for n in parts):
+                    png_frame(parts, req["files"][0])
+                    names = req["files"]
+            inline = (not names and len(req["files"]) == 1
+                      and req["files"][0].endswith((".md", ".txt"))
+                      and any(n.get("identifier") == "com.Slack:id/message_time" for n in parts)
+                      and any(n.get("identifier") == "com.Slack:id/snippet_preview_view" for n in parts))
+            if (inline or names == req["files"]) and label(control(parts, "msg_text")) == req["text"]:
+                return self.press_card_menu(row, u, "messages_list")
         self.press_message(control(walk([row]), "msg_text"), u, "messages_list")
 
     def link(self, text, author=None):
@@ -910,11 +979,14 @@ class SelfDM(NativeComposer, Android):
     def copy_timestamp(self, own):
         return self.message_ts(self.copy_message_url(own))
 
-    def copy_message_url(self, own):
+    def message_menu(self, own):
         self.issue = "message_menu_unverified"
         try:
             for attempt in range(5):
                 menu = self.view()
+                if any(n.get("identifier") == "com.Slack:id/profile_recyclerView" for n in menu):
+                    self.issue = self.verify_stage = "message_menu_opened_profile"
+                    raise ValueError(self.issue)
                 if any(label(n) == "Copy link to message" for n in menu):
                     break
                 if attempt < 4:
@@ -923,11 +995,14 @@ class SelfDM(NativeComposer, Android):
             if self.foreground() != SLACK:
                 self.issue = "message_menu_left_slack"
             raise
-        copy = exact(menu, "Copy link to message")
+        exact(menu, "Copy link to message")
         if own:
             exact(menu, "Edit message")
         self.issue = None
-        return self.copy_link(copy)
+        return menu
+
+    def copy_message_url(self, own):
+        return self.copy_link(exact(self.message_menu(own), "Copy link to message"))
 
     def copy_link(self, copy):
         marker = os.urandom(12).hex()
@@ -1108,7 +1183,7 @@ class SelfDM(NativeComposer, Android):
         # collapse the keyboard and recheck the full parent before expanding
         # the SAME draft for the independent broadcast and button checks.
         require(getattr(self, "thread_bound", None) == self.req["thread_ts"])
-        text = control(nodes, "message_input_field")["text"]
+        text = self.editor_value(control(nodes, "message_input_field"))
         if text != self.req["text"]:
             require(
                 text
@@ -1122,12 +1197,12 @@ class SelfDM(NativeComposer, Android):
         wide = self.view()
         self.reveal_parent(wide)
         field = control(wide, "message_input_field")
-        require(field["text"] == text and self.visible(field))
+        require(self.editor_value(field) == text and self.visible(field))
         if not field.get("focused"):
             self.tap(field)
         nodes[:] = self.composer_view()
         self.parent_complete(nodes)
-        require(control(nodes, "message_input_field")["text"] == text)
+        require(self.editor_value(control(nodes, "message_input_field")) == text)
 
     def thread_context(self, nodes):
         # Only readback can accept a clipped parent; the reply URL proves the thread.
@@ -1212,13 +1287,19 @@ class SelfDM(NativeComposer, Android):
             for n in nodes
             if id(n) not in posted and n.get("identifier") != "com.Slack:id/msg_text"
         ]
-        names = [
-            label(n)[6:].rsplit(", ", 1)[0]
-            for n in nodes
-            if n.get("identifier") != "com.Slack:id/msg_text"
-            and label(n).startswith("File, ")
-            and label(n).count(", ") == 2
-        ]
+        names = []
+        photos = 0
+        for n in nodes:
+            text = label(n)
+            if text.startswith("File, ") and text.count(", ") == 2:
+                names.append(text[6:].rsplit(", ", 1)[0])
+            elif text.startswith("Photo preview ") and n.get("type") == "android.view.View":
+                name = text.removeprefix("Photo preview ")
+                require(n.get("clickable") and re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9._-]{0,109}\.png", name))
+                names.append(name)
+                photos += 1
+        require(photos == sum(label(n) == "Remove photo" and n.get("type") == "android.widget.Button"
+                              and n.get("clickable") is True for n in nodes))
         require(
             len(names) == sum(label(n).lower().startswith("remove ") for n in nodes)
         )
@@ -1478,7 +1559,7 @@ class SelfDM(NativeComposer, Android):
         row = self.row(u, self.p["anchor"], self.anchor_author())
         if self.p.get("first_reaction") is True and not selected:
             self.allow_first(u, row)
-            self.tap(row, True)
+            self.press_parent(u, row)
             self.quick_menu = True
             return self.quick_button()
         if self.p.get("first_reaction") is True and selected:
@@ -1559,6 +1640,8 @@ class SelfDM(NativeComposer, Android):
     def prepare(self, req, p, files):
         if req.get("ts") and "native" in req:
             require(p.get("replace_plain") is True)
+        if req.get("ts") and not req.get("emoji"):
+            self.display_request(req, p)
         self.bind(req, p)
         if isinstance(self, Channel) and "search_workspace" in p:
             self.search_reply_channel()
@@ -1589,8 +1672,8 @@ class SelfDM(NativeComposer, Android):
         if req.get("ts"):
             row = self.row(u, p["anchor"])
             self.editable(row, u)
-            self.tap(row, True)
-            self.tap(exact(self.view(), "Edit message"))
+            self.press_parent(u, row)
+            self.tap(exact(self.message_menu(True), "Edit message"))
             e = self.field(self.view())
             require(e["text"] == p["anchor"])
         if not e.get("focused"):
@@ -1726,6 +1809,10 @@ class SelfDM(NativeComposer, Android):
         names = [
             label(x) for x in parts if x.get("identifier") == "com.Slack:id/file_name"
         ]
+        if not names and len(self.req["files"]) == 1 and self.req["files"][0].endswith(".png"):
+            image_name = self.req["files"][0]
+            require(self.visible(png_frame(parts, image_name)))
+            names = [image_name]
         if (
             not names
             and self.req["files"]
@@ -1898,6 +1985,8 @@ class SelfDM(NativeComposer, Android):
         return True
 
     def reconcile(self, req, p):
+        if req.get("ts") and not req.get("emoji"):
+            self.display_request(req, p)
         self.bind(req, p | {"repair_session": False})
         if req.get("thread_ts") or isinstance(self, Channel):
             self.hide_keyboard()
@@ -1936,10 +2025,47 @@ class SelfDM(NativeComposer, Android):
         require(self.started_us and int(ts.replace(".", "")) > self.started_us)
         require(ts > self.p["anchor_ts"])
 
+    @staticmethod
+    def display_request(original, profile):
+        markup = original.get("native")
+        displayed = original
+        if isinstance(markup, str) and re.search(r"(?m)^> ", markup):
+            parts = parse(markup, original.get("bold_headings", False))
+            require("".join(part[1] for part in parts) == original["text"])
+            # Slack exposes one extra space only at native quote starts.
+            rendered = "".join((" " if kind == "quote" else "") + title
+                               for kind, title, _ in parts)
+            displayed = dict(original, text=rendered)
+        if original.get("ts") and not original.get("emoji"):
+            # An unchanged row must never be valid evidence for a saved edit.
+            old = profile["anchor"]
+            for new in (original["text"], displayed["text"]):
+                require({old, old+" (edited)"}.isdisjoint({new, new+" (edited)"}))
+        return displayed
+
     def readback(self):
+        original = self.req
+        self.req = self.display_request(original, getattr(self, "p", {}))
+        try:
+            return self._readback_display()
+        finally:
+            self.req = original
+
+    def _readback_display(self):
         if self.req.get("emoji"):
             self.attest()
-            self.reaction_target(True)
+            chip = self.reaction_target(True)
+            # The count identifies the reaction, not the reacting account.
+            handle = self.p.get("first_reaction_handle")
+            if self.p.get("first_reaction") is True and handle is not None:
+                from .reader import reactor_details
+                require(isinstance(handle, str) and handle.strip() == handle and handle)
+                evidence = reactor_details(self, self.req["emoji"])
+                require(evidence["count"] == 1 and evidence["emoji"] == self.req["emoji"])
+                actor = one(evidence["visible_actors"])
+                require(actor["handle"] == handle and actor["name"] == self.p["author"] + " (you)")
+            else:
+                require(chip.get("selected") is True)
             self.receipt = {
                 "message_ts": self.req["ts"],
                 "permalink": self.observed_url,
@@ -2042,6 +2168,11 @@ class Channel(SelfDM):
         self.p = dict(p, anchor=text, anchor_ts=target)
 
     def check_witness_ts(self, target):
+        budget = self.p.get("peer_pages", 9)
+        if (type(budget) is not int or not 1 <= budget <= 48
+                or type(self.p.get("peer_from_latest", False)) is not bool):
+            self.issue = "invalid_peer_navigation"
+            raise ValueError(self.issue)
         witness = self.p.get("witness_ts")
         if (
             not isinstance(witness, str)
@@ -2063,11 +2194,34 @@ class Channel(SelfDM):
         # already be at the parent, with the witness further down the list.
         older = witness < target
         hint = p.get("anchor") if not older and getattr(self, "by_timestamp", False) else None
-        pages = self.anchor_pages(True, newer_from=hint)
+        limit = p.get("peer_pages", 9)
+        independent = older and p.get("peer_from_latest") is True
+        pages = self.anchor_pages(True, newer_from=hint, jump=not independent, limit=limit)
         self.find_post(pages, witness, p["author"], expected=p.get("witness"),
                        missing="witness_not_visible")
         self.wait_clipboard()
-        pages = self.anchor_pages(True, newer=older, jump=False)
+        newer = older
+        if independent:
+            # Reset the second search only on Slack's own recent-message control.
+            # Without that control, keep walking toward newer messages.
+            def recent():
+                nodes = self.view()
+                self.header(nodes)
+                self.empty(nodes)
+                return [node for node in nodes
+                        if node.get("identifier") == "com.Slack:id/advanced_message_return_to_recent_view"
+                        and node.get("clickable") is True and node.get("enabled", True)
+                        and self.visible(node)
+                        and any(label(c) == "Jump to most recent message"
+                                for c in walk([node]))]
+
+            buttons = recent()
+            if buttons:
+                button = one(buttons)
+                require(one(recent()) == button)
+                self.tap(button)
+                newer = False
+        pages = self.anchor_pages(True, newer=newer, jump=False, limit=limit)
         return self.find_post(pages, target, self.anchor_author(), expected=p.get("anchor"))
 
     def find_post(self, pages, target, author, *, expected=None, body_digest=None,
@@ -2135,9 +2289,9 @@ class Channel(SelfDM):
         self.issue = "parent_not_visible"
         raise ValueError(self.issue)
 
-    def anchor_pages(self, history, *, newer=False, jump=True, newer_from=None):
+    def anchor_pages(self, history, *, newer=False, jump=True, newer_from=None, limit=9):
         seen = set()
-        for step in range(9):
+        for step in range(limit):
             u = self.view()
             self.header(u)
             self.empty(u)
@@ -2161,7 +2315,7 @@ class Channel(SelfDM):
             if not history:
                 require(not jumps)
             yield u, listing
-            if not history or step == 8 or not snapshot:
+            if not history or step + 1 == limit or not snapshot:
                 return
             # Reopening may restore either the parent or the latest page.
             # Text guides the swipe only; both permalinks remain mandatory.

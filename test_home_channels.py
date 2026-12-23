@@ -98,3 +98,57 @@ class Home(unittest.TestCase):
         self.assertEqual(reader._home_region(rows)["rect"],
                          dict(x=0,y=216,width=780,height=152))
         self.assertIsNone(reader._home_region(rows[1:5]))
+
+class DirectoryNavigation(unittest.TestCase):
+    def test_roundtrip(self):
+        from unittest.mock import patch
+        for case in ("ok","blocked","changed","occupied"):
+            with self.subTest(case=case):
+                d=Mock()
+                d.size=(780,838)
+                d.foreground.return_value=SLACK
+                tabs=[node(t,y=740) for t in ("Home","DMs","Search")]
+                d.view.return_value=tabs
+                d.visible.return_value=True
+                def page(which,workspace):
+                    items=[node(desc="Workspace menu"),node(workspace,kind="android.widget.TextView")]
+                    items.extend(dict(node(y=710,children=[tab]),selected=tab["text"]==which) for tab in tabs)
+                    return {"rawData":json.dumps({"hierarchy":items})}
+                d.cli.side_effect=[page("Home","Example"),page("Search","Example"),
+                                   page("Home","Other" if case=="changed" else "Example")]
+                d.adb.side_effect=["mInputShown=false","mInputShown=true" if case=="blocked" else "mInputShown=false"]
+                with patch.object(reader,"query_suggestions",return_value={"status":"ok"}) as query, \
+                     patch.object(reader,"autocomplete_start") as field:
+                    if case=="occupied":
+                        field.side_effect=reader.SearchFieldOccupied()
+                    if case=="ok":
+                        self.assertEqual(reader.query_from_home(d,"Example","demo","channel"),{"status":"ok"})
+                    else:
+                        with self.assertRaises(ValueError):
+                            reader.query_from_home(d,"Example","demo","channel")
+                    if case=="occupied":
+                        query.assert_not_called()
+                    self.assertEqual(d.tap.call_count,1 if case in ("blocked","occupied") else 2)
+                    d.fill.assert_not_called()
+
+    def test_no_match_restores_only_verified_empty_search(self):
+        from unittest.mock import patch
+        for changed in (False, True):
+            with self.subTest(changed=changed):
+                d=Mock()
+                d.size=(780,838)
+                tabs=[node(t,y=740) for t in ("Home","DMs","Search")]
+                d.view.return_value=tabs
+                d.visible.return_value=True
+                d.adb.return_value="mInputShown=false"
+                error=reader.SearchFieldOccupied if changed else reader.SuggestionsUnverified
+                fields=[None,reader.SearchFieldOccupied()] if changed else [None,None,None]
+                with patch.object(reader,"_navigation",return_value=([],tabs)), \
+                     patch.object(reader,"autocomplete_start",side_effect=fields), \
+                     patch.object(reader,"query_suggestions",side_effect=reader.SuggestionsUnverified):
+                    with self.assertRaises(error):
+                        reader.query_from_home(d,"Demo","fixture","channel")
+                self.assertEqual(d.tap.call_count,1 if changed else 2)
+                if changed:
+                    d.hide_keyboard.assert_not_called()
+                d.fill.assert_not_called()

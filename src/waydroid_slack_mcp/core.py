@@ -38,6 +38,10 @@ def digest(req, files):
     return sha(json.dumps(body, sort_keys=True, separators=(",", ":")).encode())
 
 
+class ExpiredBeforeFirstGesture(ValueError):
+    """The final approval check stopped the first possible submit gesture."""
+
+
 class DeviceBusy(BlockingIOError):
     """The shared Waydroid lease is already held."""
 
@@ -176,7 +180,7 @@ def verification_detail(ui):
     stage = getattr(ui, "verify_stage", None)
     if type(stage) is str and stage in (
         "reopen", "parent_lookup", "thread_open", "reply_search", "reply_row",
-        "reply_files", "reply_link", "cleanup", "broadcast_copy",
+        "reply_files", "reply_link", "cleanup", "broadcast_copy", "message_menu_opened_profile",
     ):
         return {"verify_stage": stage}
     return {}
@@ -203,7 +207,7 @@ def execute(req, grant, root, state, ui):
             if not grant["id"].strip():
                 return reject("invalid_request_or_grant")
             if not req["text"].strip() or (
-                "native" not in req
+                "native" not in req and req.get("operation") not in ("patch", "delete_file")
                 and re.search(r"[\x00-\x09\x0b-\x1f]|<[@!#]|@\w", req["text"])
             ):
                 return reject("plain_text_only")
@@ -283,6 +287,8 @@ def execute(req, grant, root, state, ui):
                     return draft_unknown if uncertain else reject("preflight_failed_check_draft")
                 durable(done, fingerprint)
                 return {"status": observed, "evidence": "editor_only" if canvas else "composer_only"}
+            if req.get("operation") in ("patch","delete_file"):
+                ui.deadline = grant.get("expires_at")
             if not ui.prepare(req, grant["profile"], files):
                 return reject("preflight_failed_check_draft")
             if req.get("reply_broadcast"):
@@ -307,12 +313,17 @@ def execute(req, grant, root, state, ui):
             ui.started_us = ui.native_since = stamp
             ready = time.monotonic_ns()
             ui.deadline = grant.get("expires_at")
-            if scheduled:
-                if schedule(ui, req["post_at"], ui.deadline, **zone_args) is not True:
-                    return pending_schedule
-                durable(done, fingerprint)
-                return {"status": "scheduled", "post_at": req["post_at"], "evidence": "native_schedule_banner"}
-            ui.submit()
+            try:
+                if scheduled:
+                    if schedule(ui, req["post_at"], ui.deadline, **zone_args) is not True:
+                        return pending_schedule
+                    durable(done, fingerprint)
+                    return {"status": "scheduled", "post_at": req["post_at"], "evidence": "native_schedule_banner"}
+                ui.submit()
+            except ExpiredBeforeFirstGesture:
+                # This invocation owns the reservation and still holds the lock.
+                pending.unlink()
+                return reject("approval_expired_check_draft")
             sent = time.monotonic_ns()
             verified = ui.verify()
             end = time.monotonic_ns()
@@ -359,7 +370,7 @@ def reconcile(req, grant, root, state, ui):
             if not grant["id"].strip():
                 return reject("invalid_request_or_grant")
             if not req["text"].strip() or (
-                "native" not in req
+                "native" not in req and req.get("operation") not in ("patch", "delete_file")
                 and re.search(r"[\x00-\x09\x0b-\x1f]|<[@!#]|@\w", req["text"])
             ):
                 return reject("plain_text_only")
@@ -441,3 +452,98 @@ def reconcile(req, grant, root, state, ui):
         if "fingerprint" not in locals():
             return reject("reconcile_preflight_failed")
     return unknown | verification_detail(ui)
+
+
+class CreationNotDispatched(ValueError):
+    """The adapter stopped before issuing any Create gesture."""
+
+
+def create_channel_once(req, grant, state, ui):
+    """A native click is not proof of creation. Never replay an attempted click."""
+    def reject(reason):
+        return dict(status="not_submitted", reason=reason)
+
+    unknown = dict(status="creation_unknown", reason="inspect_workspace_do_not_retry")
+    attempted = False
+    try:
+        if (grant["profile"].get("mode") != "create_channel" or not grant["id"].strip()
+                or req["operation"] != "create_channel" or "expires_at" not in grant):
+            return reject("invalid_request_or_grant")
+        fingerprint = digest(req, {})
+        if fingerprint != grant["digest"]:
+            return reject("approval_mismatch")
+        with locked(state):
+            token = sha(grant["id"].encode())
+            pending = state / (token + ".pending")
+            if pending.exists():
+                if pending.read_text().partition(":")[0] != fingerprint:
+                    return reject("grant_id_conflict")
+                return unknown
+            if pending.with_suffix(".done").exists():
+                return reject("grant_id_conflict")
+            if not check_expiry(grant):
+                return reject("approval_expired")
+            # A new grant ID or a visibility change cannot resolve an
+            # uncertain attempt at the same workspace/name.
+            target_key = digest({"operation":"create_channel", "workspace":req["workspace"].casefold(),
+                                 "name":req["name"]}, {})
+            guard = state / (target_key + ".channel-attempt")
+            if guard.exists():
+                return dict(status="creation_unknown", reason="channel_attempt_pending")
+            ui.prepare(req)
+            if not check_expiry(grant):
+                return reject("approval_expired_inspect_form")
+            attempted = True
+            durable(guard, token)
+            durable(pending, f"{fingerprint}:{time.time_ns() // 1000}")
+            try:
+                ui.submit(grant["expires_at"])
+            except CreationNotDispatched:
+                # Both reservations are ours and the ledger lock is still held.
+                pending.unlink()
+                guard.unlink()
+                return reject("preflight_failed_inspect_form")
+    except DeviceBusy:
+        if not attempted:
+            return reject("device_busy")
+    except Exception:
+        if not attempted:
+            return reject("preflight_failed_inspect_form")
+    return unknown
+
+
+def inspect_channel_attempt(req, grant, state, host, observe):
+    """Check an open candidate against an attempted operation. Never release the replay guard."""
+    def reject(reason):
+        return dict(status="reconcile_unavailable", reason=reason)
+
+    try:
+        if (grant["profile"].get("mode") != "create_channel" or not grant["id"].strip()
+                or req["operation"] != "create_channel"
+                or not re.fullmatch(r"[a-z0-9-]+(?:\.enterprise)?\.slack\.com", host)):
+            return reject("invalid_request_or_grant")
+        fingerprint = digest(req, {})
+        if fingerprint != grant["digest"]:
+            return reject("approval_mismatch")
+        with locked(state):
+            pending = state / (sha(grant["id"].encode()) + ".pending")
+            if not pending.exists():
+                return reject("no_pending_submission")
+            stored, _, stamp = pending.read_text().partition(":")
+            if stored != fingerprint or not re.fullmatch(r"[1-9][0-9]{15}", stamp):
+                return reject("invalid_pending_record")
+            observed = observe(req, host)
+            channel = observed["channel_id"]
+            if (not re.fullmatch(r"[CG][A-Z0-9]{7,}", channel)
+                    or observed["channel_link"] != f"https://{host}/archives/{channel}"):
+                return reject("channel_unverified")
+            private = observed.get("observed_private") is True
+            if private and req["is_private"] is not True:
+                return reject("visibility_mismatch")
+            return dict(status="channel_observed", channel_id=channel,
+                        channel_link=observed["channel_link"], creation_verified=False,
+                        visibility_verified=private, retry_allowed=False)
+    except DeviceBusy:
+        return reject("device_busy")
+    except Exception:
+        return reject("channel_unverified")

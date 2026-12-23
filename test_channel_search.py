@@ -561,3 +561,86 @@ class ChannelSearch(unittest.TestCase):
             reader.scan_search(self.ui, "demo", "sample", 1,
                                target="https://demo.slack.com/archives/C12345678", cursor="a"*64)
         self.ui.view.assert_not_called()
+
+    def test_complete_multiline_search_rendering(self, sleep):
+        snippet = "first … second … third"
+        for suffix in ("", " (edited)"):
+            self.assertTrue(reader.search_text_matches(snippet,"first\nsecond\nthird"+suffix))
+        for wrong in ("first\nsecond\nthird more", "first\nsecond\nthird\nmore",
+                      "first\n second\nthird", "first\nsecond\nthird (edited) (edited)",
+                      "first\nsecond … third", "first\n\nsecond\nthird"):
+            self.assertFalse(reader.search_text_matches(snippet,wrong))
+
+    def test_month_day_requires_same_year_bounds(self, sleep):
+        from datetime import date
+        query = "from:me after:2026-12-19 before:2026-12-23"
+        self.assertEqual(reader.bounded_month_day("Dec 20", query),date(2026,12,20))
+        for day, q in (("Dec 24",query), ("Feb 29",query), ("Dec 20","after:2026-12-19"),
+                       ("Dec 20",query+" before:2026-12-22"),
+                       ("Dec 20","after:2025-12-19 before:2026-12-23")):
+            with self.assertRaises(ValueError):
+                reader.bounded_month_day(day,q)
+
+    def test_relative_clock_requires_prior_link_and_body(self, sleep):
+        import hashlib
+        from test_scan import screen
+        base = "https://demo.slack.com/archives/C12345678"
+        link = base + "/p1797832572123456?thread_ts=1797800000.000001&cid=C12345678"
+        pin = dict(permalink=link, body_sha256=hashlib.sha256(b"sample").hexdigest())
+        query = "after:2026-12-19 before:2026-12-23"
+        search = self.screen(self.prefix+query, True)
+        hit = next(x for x in search if x.get("type")=="android.widget.RelativeLayout")
+        hit["clickable"] = True
+        hit["children"].extend([n("message_time","2d"), n("search_message_date","Dec 20")])
+        posted = screen("sample",thread=True)
+        clock = n("message_time","2d")
+        clock["rect"]["y"] = 80
+        posted[1]["children"][0]["children"].append(clock)
+        self.ui.copy_message_url = Mock(return_value=link)
+        self.ui.back = Mock()
+        self.ui.adb = Mock(side_effect=lambda _,cmd: "America/Los_Angeles" if "timezone" in cmd else "2026-12-23")
+        def run(**kw):
+            self.ui.view = Mock(side_effect=[search,posted,posted,search])
+            return reader.resolve_search(self.ui,"demo",query,base,0,**kw)
+        with self.assertRaises(ValueError):
+            run()
+        for bad in ({"permalink":link},pin|dict(permalink=link.replace("C12345678","C12345679"))):
+            with self.assertRaises(ValueError):
+                run(known_message=bad)
+        self.ui.tap.assert_not_called()
+        with self.assertRaises(ValueError):
+            run(known_message=pin|dict(body_sha256="a"*64))
+        self.ui.copy_message_url.assert_not_called()
+        with self.assertRaises(ValueError):
+            run(known_message=pin|dict(permalink=link.replace("1797800000","1797800001")))
+        other = link.replace("1797832572123456","1797832572654321")
+        with self.assertRaises(ValueError):
+            run(known_messages=[dict(pin,permalink=other),dict(pin,body_sha256="b"*64)])
+        self.assertEqual(run(known_messages=[pin])["identity_basis"],"prior_link_and_body")
+        result = run(known_message=pin)
+        self.assertEqual(result["permalink"],link)
+        self.assertEqual(result["identity_basis"],"prior_link_and_body")
+
+    def test_batch_known_messages_and_checkpoint(self, sleep):
+        base = "https://demo.slack.com/archives/C12345678"
+        pin = dict(permalink=base+"/p1700000000000001",body_sha256="a"*64)
+        other = dict(permalink=base+"/p1700000000000002",body_sha256="b"*64)
+        self.ui.view = Mock(return_value=self.screen(self.query,True))
+        def scan(pins, cursor=None):
+            return reader.scan_search(self.ui,"demo","after:2026-12-19",1,
+                                      target=base, known_messages=pins, cursor=cursor)
+        for bad in ([],[pin,pin],[pin,dict(pin,body_sha256="b"*64)],
+                    [dict(pin,permalink=pin["permalink"].replace("C12345678","C12345679"))]):
+            with self.assertRaises(ValueError):
+                scan(bad)
+        self.ui.view.assert_not_called()
+        hit = dict(author="Alex",text="sample",ts="1700000000.000001",
+                   permalink=pin["permalink"],identity_basis="prior_link_and_body")
+        with patch.object(reader,"resolve_search",return_value=hit) as lookup:
+            first=scan([pin,other])
+            self.assertEqual(first["pages"][0][0]["identity_basis"],"prior_link_and_body")
+            self.assertEqual(scan([other,pin])["next_cursor"],first["next_cursor"])
+            lookup.reset_mock()
+            with self.assertRaises(reader.StaleCursor):
+                scan([pin],first["next_cursor"])
+            lookup.assert_not_called()

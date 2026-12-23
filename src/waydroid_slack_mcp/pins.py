@@ -1,10 +1,16 @@
 """Calibrated English Slack layout. Never infer pin state from the tab count."""
 import time
 
-from .android import Channel, chrome, control, exact, label, one, require, walk
+from .android import Channel, chrome, control, exact, guarded_tap, label, one, require, walk
 
 
 class PinChannel(Channel):
+    def press_parent(self, u, row):
+        # On a post after unpinning, the visible gutter opened a profile.
+        if "pinned" not in self.req:
+            return super().press_parent(u, row)
+        self.press_card_menu(row, u, "messages_list")
+
     def target(self, req, p):
         require(p.get("slack_connect") is False and p.get("private") is True)
         require(req["ts"] == p["anchor_ts"] and p["anchor_author"] == p["author"])
@@ -33,14 +39,13 @@ class PinChannel(Channel):
     def prepare(self, req, p, files):
         nodes, row, marked = self.target(req, p)
         require(not files and marked != req["pinned"])
-        self.open_actions(row)
+        self.open_actions(nodes, row)
         self.action(self.view())
         return True
 
-    def open_actions(self, row):
-        self.tap(row, True)
-        menu = self.view()
-        exact(menu, "Edit message")
+    def open_actions(self, nodes, row):
+        self.press_parent(nodes, row)
+        menu = self.message_menu(True)
         self.tap(exact(menu, "More actions"))
         menu = self.view()
         exact(menu, "Close sheet")
@@ -55,7 +60,7 @@ class PinChannel(Channel):
     def submit(self):
         item = self.action(self.view())
         require(self.deadline is None or time.time() < self.deadline)
-        self.tap(item)
+        guarded_tap(self, item, self.deadline, first=True)
 
     def verify(self):
         time.sleep(0.8)
@@ -65,12 +70,12 @@ class PinChannel(Channel):
         nodes, row, marked = self.target(req, p)
         if marked != req["pinned"]:
             return False
-        if not marked:
-            self.open_actions(row)
-            try:
-                self.action(self.view(), verify=True)
-            finally:
-                self.back()
+        # A stale Pinned badge alone cannot confirm a successful change.
+        self.open_actions(nodes, row)
+        try:
+            self.action(self.view(), verify=True)
+        finally:
+            self.back()
         return True
 
     def channel_title(self, nodes):

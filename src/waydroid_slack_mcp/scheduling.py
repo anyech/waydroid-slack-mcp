@@ -35,7 +35,7 @@ def plan(stamp, now, timezone=DEFAULT_ZONE, *, allow_tomorrow=False):
 
 
 def schedule(ui, stamp, deadline, timezone=DEFAULT_ZONE, *, allow_tomorrow=False):
-    from .android import exact, label, one, require
+    from .android import exact, guarded_tap, label, one, require
 
     start = time.time()
     hour, minute, display = plan(stamp, start, timezone, allow_tomorrow=allow_tomorrow)
@@ -54,7 +54,7 @@ def schedule(ui, stamp, deadline, timezone=DEFAULT_ZONE, *, allow_tomorrow=False
     zone_label = f"All times in {ZONE_NAMES[timezone]} Time (US and Canada)"
     button = ui.ready()
     valid()
-    ui.tap(button, True)  # If Android registers a short tap, never try again.
+    guarded_tap(ui, button, deadline, long=True, validate=valid, first=True)  # If Android registers a short tap, never try again.
     sheet = ui.view()
     exact(sheet, zone_label)
     exact(sheet, "Schedule message")
@@ -96,7 +96,7 @@ def schedule(ui, stamp, deadline, timezone=DEFAULT_ZONE, *, allow_tomorrow=False
     confirm = one(n for n in sheet if label(n) == "Schedule message"
                   and n["rect"]["y"] > shown["rect"]["y"] and ui.visible(n))
     valid()
-    ui.tap(confirm)
+    guarded_tap(ui, confirm, deadline, validate=valid)
     nodes = ui.view()
     ui.header(nodes)
     ui.empty(nodes)

@@ -14,6 +14,81 @@ def n(key, text="", children=None):
 
 
 class ChannelTests(unittest.TestCase):
+    def test_remote_jump_rechecks_target(self):
+        from unittest.mock import patch
+        with patch("time.sleep"):
+            a = self.distant()
+            a.link.side_effect = [a.p["witness_ts"], "1700000000.000099"]
+            with self.assertRaises(ValueError):
+                a.attest()
+            self.assertNotIn("anchor", a.p)
+            a = self.distant()
+            view = a.view
+            a.view = lambda: view() + [view()[-1]]
+            with self.assertRaises(ValueError):
+                a.attest()
+            a.tap.assert_not_called()
+
+    def distant(self, jump=True):
+        a = self.peer()
+        del a.anchor_pages
+        a.p.update(witness_ts="1699999999.000000", peer_from_latest=True)
+        a.link.side_effect = [a.p["witness_ts"], a.p["anchor_ts"]]*3
+        a.pos = 14
+        a.unlocked = Mock()
+        a.foreground = Mock(return_value="com.Slack")
+        def view():
+            who, body = {14:("Me","mine"), 1:("Other","question")}.get(a.pos,("Third",str(a.pos)))
+            listing = n("messages_list",children=[n("message_layout",children=[
+                n("name",who), n("msg_text",body)])])
+            listing["rect"] = dict(x=0,y=95,width=780,height=619)
+            nodes = [n("toolbar_compose",children=[n("title","general")]),
+                     n("message_input_field"),listing]
+            if jump and a.pos > 3:
+                nodes.append(dict(n("advanced_message_return_to_recent_view",
+                    children=[n("label","Jump to most recent message")]),clickable=True))
+            return nodes
+        def swipe(_, command):
+            fields = command.split()
+            a.pos += 1 if int(fields[5]) > int(fields[3]) else -1
+        a.view = view
+        a.tap = Mock(side_effect=lambda node:setattr(a,"pos",0))
+        a.adb = Mock(side_effect=swipe)
+        return a
+
+    def test_remote_parent_independent_latest(self):
+        from unittest.mock import patch
+        a = self.distant()
+        with patch("time.sleep"):
+            a.resolve_parent(history=True)
+        self.assertEqual(a.pos,1)
+        self.assertEqual(a.p["anchor"],"question")
+        a.tap.assert_called_once()
+        self.assertEqual(a.link.call_count,2)
+
+    def test_remote_parent_no_jump(self):
+        from unittest.mock import patch
+        with patch("time.sleep"):
+            a = self.distant(False)
+            with self.assertRaises(ValueError):
+                a.attest()
+            self.assertEqual(a.adb.call_count,8)
+            a = self.distant(False)
+            a.p["peer_pages"] = 16
+            a.attest()
+            self.assertEqual(a.pos,1)
+            a.attest()
+            self.assertEqual(a.pos,1)
+            self.assertEqual(a.link.call_count,4)
+
+    def test_remote_invalid_options(self):
+        for opts in ({"peer_pages":True},{"peer_pages":49},{"peer_pages":0},{"peer_from_latest":1}):
+            a = self.distant()
+            a.p.update(opts)
+            with self.assertRaises(ValueError):
+                a.check_witness_ts(a.p["anchor_ts"])
+            a.link.assert_not_called()
+
     def test_reply_card_changed_at_link(self):
         from copy import deepcopy
         for timing in ("before", "after"):
@@ -734,3 +809,39 @@ class GroupedTests(unittest.TestCase):
         listing["children"].insert(1, n("divider"))
         with self.assertRaises(ValueError):
             a.row(u, "second")
+
+class EditDisplayCollision(unittest.TestCase):
+    def test_unsaved_original_is_not_an_edit_receipt(self):
+        for quote in (False, True):
+            with self.subTest(quote=quote):
+                d = Channel()
+                ts = "1700000000.123456"
+                old = (" " if quote else "") + "note (edited)"
+                req = dict(ts=ts,text="note",files=[])
+                if quote:
+                    req["native"] = "> note"
+                d.req = req
+                d.p = dict(anchor=old,author="Me",replace_plain=True)
+                d.link = Mock(return_value=ts)
+                d.observed_url = "https://demo.slack.com/archives/C12345678/p1700000000123456"
+                d.field = Mock(return_value={"text":""})
+                d.cleanup = Mock()
+                row = n("message_layout",children=[n("name","Me"),n("msg_text",old)])
+                d.view = Mock(return_value=[n("messages_list",children=[row])])
+                with self.assertRaises(ValueError):
+                    d.readback()
+                d.link.assert_not_called()
+                self.assertIs(d.req,req)
+                self.assertFalse(getattr(d,"receipt",None))
+
+    def test_ambiguous_edit_rejected_before_binding(self):
+        for old,new in (("note (edited)","note"),("note","note"),("note","note (edited)")):
+            with self.subTest(old=old,new=new):
+                d = Channel()
+                d.bind = Mock(side_effect=AssertionError("device binding attempted"))
+                with self.assertRaises(ValueError):
+                    d.prepare(dict(ts="1700000000.123456",text=new,files=[]),dict(anchor=old),{})
+                d.bind.assert_not_called()
+                with self.assertRaises(ValueError):
+                    d.reconcile(dict(ts="1700000000.123456",text=new,files=[]),dict(anchor=old))
+                d.bind.assert_not_called()

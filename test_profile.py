@@ -47,6 +47,36 @@ class Profile(unittest.TestCase):
         self.assertIsNone(result["presence_text"])
 
 
+    def test_work_email_pin(self):
+        import hashlib
+        email="alex@example.org"
+        digest=hashlib.sha256(email.encode()).hexdigest()
+        heading=n("profile_section_heading_container",children=[n("heading_text_view","Contact Information")])
+        entry=n("container",children=[n("title",email),n("subtitle","Work")])
+        rows=self.root[1]["children"]
+        rows.extend([heading,entry])
+        def read(pin=digest):
+            return reader.visible_profile(self.device,"Example",email_pin=pin)
+        result=read()
+        self.assertTrue(result["work_email_verified"])
+        self.assertNotIn(email,str(result))
+        self.assertNotIn(digest,str(result))
+        self.assertNotIn("work_email_verified",reader.visible_profile(self.device,"Example"))
+        with self.assertRaises(ValueError):
+            read("0"*64)
+        rows.append(entry)
+        with self.assertRaises(ValueError):
+            read()
+        rows.pop()
+        entry["children"][1]["text"]="Personal"
+        with self.assertRaises(ValueError):
+            read()
+        entry["children"][1]["text"]="Work"
+        heading["children"][0]["text"]="Other"
+        with self.assertRaises(ValueError):
+            read()
+
+
 class Suggestion(unittest.TestCase):
     def test_exact_handle(self):
         device = Channel()
@@ -225,6 +255,26 @@ class QuerySuggestions(unittest.TestCase):
             reader.query_suggestions(self.d, "you", "name")
         self.assertEqual(self.field["text"], "")
 
+    def test_full_name_preserves_namesakes(self):
+        def row(name,handle):
+            return n("sk_list_user_view",children=[n("text_primary",name),n("text_secondary","∙ @"+handle)])
+        self.roots[1]["children"]=[row("Ada Rivers","one"),row("Ada Rivers Jr","two"),
+                                   row("Ada Rivers (you)","three"),row("Sam Rivers","ada")]
+        result=reader.query_suggestions(self.d,"Ada Rivers","full_name")
+        self.assertEqual([x["handle"] for x in result["people"]],["one","three"])
+        self.assertTrue(all(x["user_id"] is None for x in result["people"]))
+        self.assertFalse(result["complete"])
+        self.assertEqual(self.field["text"],"")
+        self.roots[1]["children"]=[row("李 明","four")]
+        self.assertEqual(reader.query_suggestions(self.d,"李 明","full_name")["people"][0]["handle"],"four")
+
+    def test_full_name_reject_before_navigation(self):
+        for token in ("alex OR bob","Ada  Rivers","Ada\nRivers","Ada from:me","A"*81,"@Ada Rivers"):
+            with self.assertRaises(ValueError):
+                reader.query_from_home(self.d,"Demo",token,"full_name")
+        self.d.fill.assert_not_called()
+        self.d.adb.assert_not_called()
+
     def test_name_reject_filters(self):
         for q in ("OR", "name:me", "two terms", "u\nv", "@user"):
             with self.assertRaises(ValueError):
@@ -305,3 +355,32 @@ class FocusSuggestions(unittest.TestCase):
         self.d.fill.side_effect = lambda _: self.field.update(text="changed")
         self.assertEqual(self.dispatch_query(), generic)
         self.d.fill.assert_called_once_with("alice")
+
+class HomeProfile(unittest.TestCase):
+    def test_account_binding(self):
+        from unittest.mock import patch
+        for case in ("ok","wrong","changed","missing"):
+            with self.subTest(case=case):
+                d=Channel()
+                d.size=(780,838)
+                d.tap,d.back=Mock(),Mock()
+                home=dict(n("avatar",children=[n("text","User menu for Alex")]),clickable=True)
+                account=dict(n("row",children=[n("text","Alex")]),clickable=True)
+                menu=[account,n("label","Preferences"),n("label","Set a status")]
+                profile=[n("toolbar",children=[n("title","Profile")]),
+                         n("profile_recyclerView",children=[n("profile_header_holder",children=[
+                             n("profile_name","Alex Example")])])]
+                if case!="missing":
+                    profile.append(dict(n("button","Edit profile"),clickable=True,type="android.widget.Button"))
+                d.view=Mock(side_effect=[[home],menu,list(walk(profile)),[home]])
+                nav=Mock(side_effect=[None,ValueError() if case=="changed" else None])
+                with patch.object(reader,"_navigation",nav):
+                    def read():
+                        return reader.profile_from_home(d,"Demo","Other" if case=="wrong" else "Alex","Alex Example")
+                    if case=="ok":
+                        self.assertEqual(read()["name"],"Alex Example")
+                        d.back.assert_called_once()
+                    else:
+                        with self.assertRaises(ValueError):
+                            read()
+                self.assertEqual(d.tap.call_count,0 if case=="wrong" else 2)
