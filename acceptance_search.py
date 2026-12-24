@@ -64,6 +64,38 @@ async def linked(root):
     print("Linked search: two processes, one simulated scroll, stale checkpoint rejected")
 
 
+HOME_QUERY = '"fixture pair" from:me after:2026-01-01'
+
+
+async def home(root, mode):
+    profile = dict(home_workspace="Example", queries=[HOME_QUERY], result_channels=["demo"])
+    if mode == "filtered":
+        profile["result_channels"] = ["allowed"]
+    params = StdioServerParameters(command=sys.executable, args=[__file__, root, mode],
+        env={"WAYDROID_SLACK_SEARCH_PROFILE": json.dumps(profile)})
+    name = "slack_search_messages"
+    trace = Path(root) / mode
+    async with stdio_client(params) as streams, ClientSession(*streams) as client:
+        await client.initialize()
+        denied = await client.call_tool(name, {"query": "not-listed"})
+        assert denied.isError and not trace.exists()
+        result = await client.call_tool(name, {"query": HOME_QUERY})
+        assert trace.read_text().splitlines() == ["connect", "home", "search", "fill", "submit", "back", "home"]
+        assert "excluded-body" not in result.model_dump_json()
+        if mode == "changed":
+            assert result.isError and "sample" not in result.model_dump_json()
+        elif mode == "filtered":
+            assert not result.isError and "sample" not in result.model_dump_json()
+            assert result.structuredContent == dict(status="ok", scope="visible_workspace_search",
+                untrusted=True, complete=False, displayed_total=7, messages=[], reason="no_allowed_visible_rows")
+        else:
+            assert not result.isError
+            assert result.structuredContent == dict(status="ok", scope="visible_workspace_search",
+                untrusted=True, complete=False, displayed_total=7,
+                messages=[dict(author="Alex", channel="demo", text="sample")])
+    print("Workspace search:", mode, "isolated simulated result and one submission")
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1:
         from test_workspace_search import view
@@ -94,7 +126,82 @@ if __name__ == "__main__":
 
         server.STATE = Path(sys.argv[1])
         server.reader.Channel = Device
-        if len(sys.argv) == 3:
+        if len(sys.argv) == 3 and sys.argv[2] in ("home", "changed", "filtered"):
+            from test_home_channels import node
+            from test_channel_search import ChannelSearch
+            from waydroid_slack_mcp.android import SLACK
+            fixture = ChannelSearch()
+            fixture.query = HOME_QUERY
+            mode = sys.argv[2]
+
+            class HomeDevice(Device):
+                phase = "home"
+
+                def record(self, action):
+                    with (server.STATE / mode).open("a") as trace:
+                        print(action, file=trace)
+
+                def connect(self):
+                    self.record("connect")
+
+                def unlocked(self):
+                    pass
+
+                def foreground(self):
+                    return SLACK
+
+                def cli(self, *args):
+                    assert args == ("dump", "ui", "--format", "raw")
+                    assert self.phase in ("home", "returned")
+                    self.record("home")
+                    changed = self.phase == "returned" and mode == "changed"
+                    header = [node(desc="Workspace menu"),
+                              node("Other" if changed else "Example", kind="android.widget.TextView"),
+                              dict(node(y=710, children=[node("Home", y=740)]), selected=True),
+                              node("DMs", y=740), node("Search", y=740)]
+                    return {"rawData": json.dumps({"hierarchy": header})}
+
+                def adb(self, *args):
+                    if args == ("shell", "dumpsys input_method"):
+                        return "mInputShown=false"
+                    return super().adb(*args)
+
+                def view(self):
+                    if self.phase == "home":
+                        return [node("Search", y=740)]
+                    if self.phase == "search":
+                        return fixture.screen("")
+                    if self.phase == "fill":
+                        return fixture.screen(HOME_QUERY)
+                    assert self.phase == "submit"
+                    nodes = fixture.screen(HOME_QUERY, True)
+                    other = fixture.screen(HOME_QUERY, True, "other")
+                    server.reader.control(other, "msg_text")["text"] = "excluded-body"
+                    server.reader.control(nodes, "recyclerview")["children"].extend(
+                        server.reader.control(other, "recyclerview")["children"])
+                    return nodes
+
+                def tap(self, target):
+                    if self.phase == "home":
+                        assert target["text"] == "Search"
+                        self.phase = "search"
+                    else:
+                        assert self.phase == "fill" and target["identifier"] == "com.Slack:id/container"
+                        self.phase = "submit"
+                    self.record(self.phase)
+
+                def fill(self, value):
+                    assert self.phase == "search" and value == HOME_QUERY
+                    self.phase = "fill"
+                    self.record("fill")
+
+                def back(self):
+                    assert self.phase == "submit"
+                    self.phase = "returned"
+                    self.record("back")
+
+            server.reader.Channel = HomeDevice
+        elif len(sys.argv) == 3:
             from test_channel_search import ChannelSearch
             fixture = ChannelSearch()
             fixture.setUp()
@@ -124,3 +231,5 @@ if __name__ == "__main__":
         with tempfile.TemporaryDirectory() as tmp:
             asyncio.run(test(tmp))
             asyncio.run(linked(tmp))
+            for mode in ("home", "changed", "filtered"):
+                asyncio.run(home(tmp, mode))

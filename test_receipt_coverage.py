@@ -121,6 +121,27 @@ class Traversal(unittest.TestCase):
         self.assertEqual(check(first,middle|dict(gap_detected=True),last),"gap")
         self.assertEqual(check(first,middle,last|dict(stop="repeated_view",next_cursor=None)),"thread_linked")
 
+    def test_thread_empty_terminal_pages_need_progress_evidence(self):
+        from parity_reads import thread_traversal
+        reply = message(2, ROOT)
+        first = scan(reply, scope="thread_viewports") | dict(
+            parent=message(1), direction="newer", resume_cursor=None,
+            next_cursor="a"*64, stop="limit", chronological_index=[[0,0]])
+        last = scan(scope="thread_viewports") | dict(direction="newer",
+            resume_cursor="a"*64, next_cursor=None, stop="repeated_view",
+            chronological_index=[])
+        def check(**extra):
+            return thread_traversal([receipt(reply)], [first, last | extra])
+        self.assertEqual(check(pages=[]), "no_progress")
+        self.assertEqual(check(continuation_status="no_progress"), "no_progress")
+        self.assertEqual(check(resume_cursor="b"*64), "chain")
+        self.assertEqual(check(gap_detected=True), "gap")
+        for pages in ([[]], [[], []]):
+            with self.subTest(pages=pages):
+                self.assertEqual(check(pages=pages), "progress_unverified")
+        self.assertEqual(check(reply_coverage=dict(verified=2,visible_total=2,
+            status="count_matched")), "progress_unverified")
+
     def test_thread_coverage_conflicts(self):
         from parity_reads import thread_traversal
         a,b=message(2,ROOT),message(3,ROOT)

@@ -251,6 +251,10 @@ def _traversal(receipts, scans, *, thread):
                 stalled = True
     if stalled:
         return "no_progress"
+    if thread and scans[-1].get("stop") == "repeated_view" and not any(scans[-1]["pages"]):
+        # A legacy trace or filtering may hide movement. Per-call verification
+        # counts include the checkpoint and cannot establish new timestamps.
+        return "progress_unverified"
     return "thread_linked" if thread else "boundary_linked"
 
 

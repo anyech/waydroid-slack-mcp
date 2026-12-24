@@ -112,3 +112,49 @@ class HistoryCursor(unittest.TestCase):
         self.assertEqual(changed["pages"],[[]])
         self.assertNotEqual(changed.get("continuation_status"),"no_progress")
         self.assertTrue(changed["gap_detected"])
+
+@patch("time.sleep")
+class SplitCheckpoint(unittest.TestCase):
+    def setUp(self):
+        from test_channel import n
+        from waydroid_slack_mcp.android import walk
+        self.d=Channel()
+        self.d.size=(780,838)
+        self.d.tap,self.d.adb=Mock(),Mock()
+        self.target=BASE+"/p"+ROOT.replace(".","")
+        self.d.copy_message_url=Mock(return_value=self.target)
+        def content(filename):
+            return n("message_details_content",children=[n("file_frame_layout",children=[filename])])
+        first=content(n("file_name","one.html"))
+        first["children"].append(n("msg_text","root"))
+        self.filename=n("file_name","two.html")
+        self.button=dict(n("overflow_actions_icon"),clickable=True)
+        cards=[n("message_details_layout",children=[n("message_details_header",children=[n("name","Alex")]),first]),
+               n("message_details_layout",children=[content(self.filename),n("reactions_layout"),
+                    n("message_details_thread_actions_bar",children=[self.button])])]
+        for y,card in zip((60,70),cards):
+            for part in walk([card]):
+                part["rect"]["y"]=y
+        nodes=screen("",thread=True)
+        nodes[1]["children"]=cards
+        self.d.view=Mock(return_value=list(walk(nodes[:2])))
+        self.opts=dict(thread=True,include_parent=True,direction="newer",target=self.target)
+
+    def test_pinned_split_checkpoint(self,_):
+        from hashlib import sha256
+        pin=dict(author="Alex",sha256=sha256(b"root").hexdigest())
+        result=reader.scan(self.d,"demo",1,root_pin=pin,**self.opts)
+        self.assertEqual(result["parent"]["ts"],ROOT)
+        self.assertEqual(result["pages"],[[]])
+        self.d.tap.assert_called_once_with(self.button)
+        self.assertTrue(result["next_cursor"])
+        self.filename["text"]="different.html"
+        with self.assertRaises(reader.StaleCursor):
+            reader.scan(self.d,"demo",1,cursor=result["next_cursor"],**self.opts)
+        self.d.adb.assert_not_called()
+
+    def test_no_second_file_no_tap(self,_):
+        self.filename["text"]=""
+        with self.assertRaises(ValueError):
+            reader.scan(self.d,"demo",1,**self.opts)
+        self.d.tap.assert_not_called()

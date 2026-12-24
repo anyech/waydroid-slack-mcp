@@ -274,8 +274,15 @@ def execute(req, grant, root, state, ui):
                 try:
                     profile = grant["profile"]
                     zone_args = {"timezone": profile["schedule_timezone"]} if "schedule_timezone" in profile else {}
-                    if profile.get("schedule_tomorrow") is True:
+                    if "schedule_date" in profile:
+                        if not isinstance(profile["schedule_date"], str):
+                            raise ValueError()
+                        zone_args["calendar_date"] = profile["schedule_date"]
+                        zone_args["allow_next_month"] = profile.get("schedule_next_month") is True
+                    elif profile.get("schedule_tomorrow") is True:
                         zone_args["allow_tomorrow"] = True
+                        if profile.get("schedule_next_month") is True:
+                            zone_args["allow_next_month"] = True
                     plan(req["post_at"], time.time(), **zone_args)
                 except ValueError:
                     return reject("unsupported_schedule_time")
@@ -375,7 +382,7 @@ def execute(req, grant, root, state, ui):
     return {"status": "unknown", "reason": "reconcile_before_retry"} | verification_detail(ui)
 
 
-def reconcile(req, grant, root, state, ui, *, fresh_canvas=False):
+def reconcile(req, grant, root, state, ui, *, fresh_canvas=False, fresh_draft=False):
     """Read back one already-pending submission; never prepares or submits."""
 
     def reject(reason):
@@ -453,19 +460,28 @@ def reconcile(req, grant, root, state, ui, *, fresh_canvas=False):
                     return unknown
                 result = dict(status="confirmed", evidence="native_ui_reconcile",
                               post_at=due, message_ts=ts, permalink=url, delay_us=delay)
-                if not replay:
+                if replay:
+                    # Do not repair contradictory stored evidence by recomputing it.
+                    if any(type(observed.get(k)) is not type(v) or observed[k] != v
+                           for k, v in result.items()):
+                        return {"status": "unknown", "reason": "receipt_conflict"}
+                    result["recorded_evidence"] = result.pop("evidence")
+                else:
                     durable(path, json.dumps(dict(result, digest=fingerprint)))
                 return dict(result, replayed=replay)
-            if done.exists():
-                if done.read_text() == fingerprint:
-                    if draft:
-                        return {"status": "draft_staged", "replayed": True}
+            recorded = done.exists()
+            if recorded:
+                if done.read_text() != fingerprint:
+                    return unknown
+                if not draft:
                     return confirmed(done, fingerprint, req, grant["profile"])
-                return unknown
+                if not fresh_draft:
+                    return {"status": "draft_staged", "replayed": True}
             if draft:
                 if ui.check_draft(req, grant["profile"]) is not True:
                     return unknown
-                durable(done, fingerprint)
+                if not recorded:
+                    durable(done, fingerprint)
                 return {"status": "draft_staged", "evidence": "composer_recheck"}
             stamp = pending.read_text().partition(":")[2]
             ui.started_us = ui.native_since = (

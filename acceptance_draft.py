@@ -32,6 +32,12 @@ async def run(root, timeout=False):
             result = await client.call_tool(NAME, ARGS)
             assert not result.isError and result.structuredContent["status"] == "draft_staged"
             assert result.structuredContent.get("replayed", False) == replay
+            if replay:
+                assert (await client.call_tool(NAME, dict(ARGS, fresh=True))).isError
+                current = await client.call_tool("slack_check_draft", dict(ARGS, fresh=True))
+                assert current.structuredContent == {"status":"draft_staged","evidence":"composer_recheck"}
+                cached = await client.call_tool("slack_check_draft", ARGS)
+                assert cached.structuredContent == {"status":"draft_staged","replayed":True}
     assert (root / "events").read_text() == "fill"
     print("Draft grant rejected for Send; one fill, no submit across two processes")
 

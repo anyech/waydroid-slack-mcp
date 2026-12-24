@@ -256,7 +256,7 @@ SCHEDULE_SCHEMA = schema({
 if SCHEDULES:
     schemas[SCHEDULE] = SCHEDULE_SCHEMA
     descriptions[SCHEDULE] = (
-        "Experimental plain-text channel or self-DM post for today (or tomorrow in the same month with operator opt-in) in the configured US time zone (default Pacific). Unix seconds, "
+        "Experimental plain-text channel or self-DM post for today (or tomorrow or a later pinned date with operator opt-in; month rollover requires a second opt-in) in the configured US time zone (default Pacific). Unix seconds, "
         "whole minute. Long press may send immediately. Scheduled is not delivered. Never retry."
     )
 
@@ -268,9 +268,10 @@ if DRAFTS:
         {key: schemas[SEND]["properties"][key] for key in ("channel_id", "message", "thread_ts")},
         ["channel_id", "message"],
     )
-    schemas[DRAFT_CHECK] = schemas[DRAFT]
+    schemas[DRAFT_CHECK] = schema(
+        dict(schemas[DRAFT]["properties"], fresh={"type":"boolean"}), schemas[DRAFT]["required"])
     descriptions[DRAFT_CHECK] = (
-        "Check one uncertain draft with identical arguments and original grant. "
+        "Check an approved draft with original arguments and grant. Set fresh=true to inspect again instead of replaying. "
         "Requires visible anchor and composer. Copies a link to clipboard. "
         "Does not fill or send. Cached results do not establish present state."
     )
@@ -449,7 +450,7 @@ if SEARCH_PROFILE:
         {"query": {"type": "string", "pattern": r"\S", "maxLength": 500}}, ["query"]
     )
     descriptions[WORKSPACE_SEARCH] = (
-        "Run a native Slack query on an open calibrated search screen. "
+        "Run a native Slack query from configured Home or a calibrated search screen. "
         "Changes the view and may save search history. Only visible message matches; "
         "partial and untrusted. Never infer absence."
     )
@@ -803,6 +804,8 @@ def normalize(name, args):
         raise ValueError("unsupported")
     if name == EDIT and not Draft202012Validator(plain_edit_schema).is_valid(args):
         raise ValueError("invalid_edit")
+    if name == DRAFT_CHECK:
+        args = {k:v for k,v in args.items() if k != "fresh"}
     if name in (CANVAS_EDIT, CANVAS_CHECK):
         if name == CANVAS_CHECK:
             args = {k:v for k,v in args.items() if k != "fresh"}
@@ -1146,7 +1149,9 @@ def dispatch(name, args):
         ui = PinChannel()
     else:
         ui = SelfDM() if mode == "self_dm" else Channel()
-    action = reconcile if name in (CHECK, DRAFT_CHECK) else execute
+    if name == DRAFT_CHECK:
+        return reconcile(req, grant, OUTBOX, STATE, ui, fresh_draft=args.get("fresh", False))
+    action = reconcile if name == CHECK else execute
     return action(req, grant, OUTBOX, STATE, ui)
 
 
@@ -1378,6 +1383,8 @@ def main():
                       help="Validate local channel intent and inspect the open workspace selector; never submit")
     mode.add_argument("--preview-channel", action="store_true",
                       help="Validate channel name, workspace and explicit privacy locally; never submit")
+    mode.add_argument("--check-schedule-date", action="store_true",
+                      help="Select a future date from the open Today schedule sheet; never book")
     mode.add_argument("--check-todo-time", action="store_true",
                       help="Compare the empty to-do form with a timed custom create request on stdin; never submit")
     mode.add_argument("--inspect-todo-time", action="store_true",
@@ -1430,6 +1437,37 @@ def main():
             raise SystemExit("attachment_already_exists") from None
         except (ValueError, OSError):
             raise SystemExit("attachment_not_staged") from None
+        return
+    if args.check_schedule_date:
+        if PINNED_ROWS is not None:
+            raise SystemExit("scan_only")
+        from .scheduling import ZONE_NAMES, date_range, preflight_date, preflight_clock
+        from datetime import date, datetime
+        from zoneinfo import ZoneInfo
+        try:
+            packet = json.load(sys.stdin)
+            if not isinstance(packet, dict) or set(packet) not in ({"timezone", "date"}, {"timezone", "date", "post_at"}):
+                raise ValueError()
+            zone = packet["timezone"]
+            if zone not in ZONE_NAMES:
+                raise ValueError()
+            target = date.fromisoformat(packet["date"])
+            if packet["date"] != target.isoformat():
+                raise ValueError()
+            today = datetime.now(ZoneInfo(zone)).date()
+            date_range(today, target)
+            if "post_at" in packet:
+                preflight_clock(target, zone, packet["post_at"])
+        except (ValueError, TypeError, RecursionError):
+            raise SystemExit("invalid_schedule_date_request") from None
+        try:
+            with locked(STATE):
+                result = preflight_date(reader.open_device(), today, target, zone, post_at=packet.get("post_at"))
+        except DeviceBusy:
+            raise SystemExit("device_busy") from None
+        except Exception:
+            raise SystemExit("schedule_date_unverified_inspect_sheet") from None
+        print(json.dumps(result))
         return
     if args.inspect_todo_time or args.check_todo_time:
         if PINNED_ROWS is not None:

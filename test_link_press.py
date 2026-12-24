@@ -429,3 +429,117 @@ class FinalCardFrame(unittest.TestCase):
                     d._dispatch_tap.assert_not_called()
                 self.assertIsNone(getattr(d,"_card_menu_listing",None))
                 self.assertEqual(d.cli.call_count,1)
+
+class PeerThreadMenu(unittest.TestCase):
+    def test_short_peer_and_witness_never_press_avatar_margin(self):
+        for who in ("Other", "Me"):
+            for mode in ("valid", "missing", "interactive"):
+                with self.subTest(who=who, mode=mode):
+                    d = Channel()
+                    d.size = (780, 838)
+                    d.req = dict(thread_ts="1700000000.000001", files=["test.html"])
+                    d.p = dict(author="Me", anchor_author="Other")
+                    author = node("name",81,279,97,27,who)
+                    clock = dict(node("message_time",188,281,61,23,"12:00"),
+                                 ref="@e7", clickable=mode=="interactive")
+                    header = node("header_container",81,279,182,27,
+                                  children=[author] if mode=="missing" else [author,clock])
+                    row = node("message_layout",0,274,780,62,children=[
+                        header,node("msg_text",81,306,681,25,"short")])
+                    listing = node("messages_list",0,95,780,619,children=[row])
+                    d.view = Mock(return_value=[listing])
+                    d.tap, d.press_message = Mock(), Mock()
+                    if mode == "valid":
+                        d.press_parent([listing],row)
+                        d.tap.assert_called_once_with(clock,True)
+                    else:
+                        with self.assertRaises(ValueError):
+                            d.press_parent([listing],row)
+                        d.tap.assert_not_called()
+                    d.press_message.assert_not_called()
+
+@patch("time.sleep")
+class ReplyMenu(unittest.TestCase):
+    def test_reply_requires_message_menu_through_final_frame(self, sleep):
+        for readback in (False, True):
+            for case in ("valid", "body", "profile", "missing", "lost", "overlay"):
+                with self.subTest(readback=readback, case=case):
+                    d = Channel()
+                    d.size = (780,838)
+                    d.p = dict(anchor="post", author="Me", anchor_author="Other")
+                    d.by_timestamp = True
+                    d.row = Mock(return_value=node("message_layout",0,50,700,140))
+                    d.unlocked = d.press_parent = d.hide_keyboard = Mock()
+                    d.foreground = Mock(return_value="com.Slack")
+                    d._dispatch_tap = Mock()
+                    reply = dict(node("msg_text" if case=="body" else "title",20,100,150,34,"Reply"),ref="@e3")
+                    copy = dict(node("title",20,300,270,34,"Copy link to message"),ref="@e6")
+                    profile = node("profile_recyclerView",0,60,770,720)
+                    menu = [reply,copy]
+                    if case=="profile":
+                        menu.append(profile)
+                    if case=="missing":
+                        menu.remove(copy)
+                    final = [reply] if case=="lost" else menu+[profile] if case=="overlay" else menu
+                    d.view = Mock(return_value=menu)
+                    d.cli = Mock(return_value={"elements":final})
+                    d.empty = d.thread_context = Mock(side_effect=ValueError("after tap"))
+                    with self.assertRaises(ValueError):
+                        d.open_thread(readback=readback)
+                    if case=="valid":
+                        d._dispatch_tap.assert_called_once_with("@e3",False)
+                    else:
+                        d._dispatch_tap.assert_not_called()
+
+class PeerAttachmentReceipt(unittest.TestCase):
+    def test_current_parent(self):
+        from unittest.mock import patch
+        for stamp in ("1700000000.000001","1700000000.000002"):
+            d=Channel()
+            d.req=dict(thread_ts="1700000000.000001",files=["a.html"],text="answer")
+            d.p=dict(auto_open=True,author="Me",anchor_author="Peer",anchor_ts=d.req["thread_ts"],anchor="question")
+            d.thread_bound=d.req["thread_ts"]
+            d.reopen=Mock(side_effect=AssertionError("lost verified thread"))
+            d.hide_keyboard=d.wait_clipboard=d.empty=d.thread_context=d.parent=Mock()
+            d.view=Mock(return_value=[node("replies_list",0,95,780,619)])
+            d.thread_link=Mock(return_value=stamp)
+            d.confirm_reply=Mock(return_value=True)
+            with patch("time.sleep"):
+                if stamp==d.thread_bound:
+                    self.assertTrue(d.verify())
+                    d.confirm_reply.assert_called_once()
+                else:
+                    with self.assertRaises(ValueError):
+                        d.verify()
+                    d.confirm_reply.assert_not_called()
+
+    def test_short_reply_clock(self):
+        from copy import deepcopy
+        for change in (False,True):
+            d=Channel()
+            d.size=(780,838)
+            d.unlocked=Mock()
+            d.foreground=Mock(return_value="com.Slack")
+            d._dispatch_tap=Mock()
+            author=node("name",81,414,97,27,"Me")
+            clock=dict(node("message_time",188,416,70,23,"11:00"),ref="@e15")
+            header=node("header_container",81,414,182,27,children=[author,clock])
+            body=node("msg_text",81,441,681,27,"answer")
+            row=node("message_layout",0,409,780,153,children=[
+                header,body,node("file_name",81,491,200,22,"a.html")])
+            listing=node("replies_list",0,95,780,619,children=[row])
+            final=deepcopy(listing)
+            if change:
+                final["children"][0]["children"][-1]["text"]="other.html"
+            d.view=Mock(return_value=[listing])
+            d.cli=Mock(return_value={"elements":[final]})
+            d.p=dict(author="Me",anchor_author="Peer")
+            d.req=dict(files=["a.html"],text="answer")
+            d.press_message=Mock(side_effect=AssertionError("unsafe margin"))
+            if change:
+                with self.assertRaises(ValueError):
+                    d.press_reply_evidence(body,[listing])
+                d._dispatch_tap.assert_not_called()
+            else:
+                d.press_reply_evidence(body,[listing])
+                d._dispatch_tap.assert_called_once_with("@e15",True)

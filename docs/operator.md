@@ -434,6 +434,11 @@ newly matching row. This includes long replies that fill the viewport.
 The SDK response keeps stop=repeated_view, next_cursor=null and
 complete=false. Do not infer the end of a thread from this signal.
 An empty filtered result alone is not evidence of a stalled scan.
+For a final repeated viewport containing only empty page lists and no
+explicit stall marker, the offline thread checker returns
+`progress_unverified` (exit 1). Even a matching footer count may include
+the checkpoint. This does not invalidate a filtered intermediate page
+with a valid handoff to later replies.
 
 Home-originated directory, profile and history navigation also check the
 raw feed after verifying the requested workspace and selected Home tab.

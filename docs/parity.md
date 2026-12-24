@@ -1,6 +1,6 @@
 # Functional coverage, not a drop-in replacement
 
-Reference: [Slack MCP server overview](https://docs.slack.dev/ai/slack-mcp-server/).
+[Task status and exit criteria](task-status.md) · Reference: [Slack MCP server overview](https://docs.slack.dev/ai/slack-mcp-server/).
 These are task-level comparisons, not claims of identical tool schemas.
 The adapter uses the Android app, not Slack API tokens or server receipts.
 
@@ -25,7 +25,9 @@ The adapter uses the Android app, not Slack API tokens or server receipts.
   coverage. A forward scan found both known replies in a two-reply thread.
 - **Search:** Android channel-scoped date search, zero matches, overlapping
   result pages and two recent post links were exercised. Workspace-wide
-  searches remain simulated. Linked channel search can resume on the last
+  Android UI checks covered a keyword, exact phrase, sender and date
+  filters and a zero-hit control. The Home-based MCP route has only
+  synthetic coverage; no end-to-end workspace MCP claim. Linked channel search can resume on the last
   results screen. On Android two clients returned two then one new hit;
   a third rejected the stale checkpoint. One four-hit viewport included
   a day-relative reply verified against a prior link and displayed-body
@@ -654,3 +656,61 @@ A further live visit after an Android Slack client restart matched the
 previously stored Canvas fingerprint, but returned canvas_text_not_exposed
 again. No overwrite was attempted. A separate offline stdio replay tested
 fresh=true on slack_check_canvas_text, not a live persistence observation.
+
+### Native Reply menu on an own short post
+
+On Android in a one-member private test channel, the portable adapter
+verified an editable short post by its native message link. It reopened
+the menu through the same card's timestamp and rechecked Reply and Copy
+link to message at dispatch. One Reply tap opened an empty thread composer;
+the parent author, body and independently copied parent timestamp matched.
+The channel composer remained empty after returning. This exercised the
+adapter directly, not an MCP send, another author's post or file delivery.
+
+### Two-file parent split across native cards
+
+A HOME candidate tapped Reply once on an editable short post in a solo
+test channel. The composer was empty but the single-card verifier rejected
+two adjacent message_details_layout nodes. The first held the header,
+body and one file; the second held another file, reactions and the only
+thread action bar. On that same screen the updated portable adapter copied
+the parent link through that bar, returned to the channel, and independently
+matched the editable post's native channel and timestamp. No message was
+sent. This covers the fully visible two-card layout only, not arbitrary
+attachment groups, other authors, or an end-to-end HOME send.
+
+The portable history reader also exercised this layout on Android. A
+one-screen forward scan pinned the author, body digest and native parent
+link, returned the parent and a checkpoint with no reply rows. Resuming
+in the same process returned no duplicate parent and no gap flag. It
+stopped at repeated_view with complete=false, not a proven thread end.
+For a split parent-only checkpoint, the ordered displayed filenames are
+also bound to the cursor. They are not stable file IDs.
+
+A separate live run used two independent portable MCP stdio processes
+on the same solo-channel two-file parent. The first one-screen scan
+matched the parent timestamp, author and text and returned a cursor.
+The second process rejected a one-digit cursor change with stale_cursor,
+then accepted the original cursor without returning the parent again.
+It reported no gap, repeated_view, no_progress and complete=false. This
+tests checkpoint handoff at a stationary viewport, not new reply coverage.
+
+### Collapsed thread draft inspection
+
+In a solo Android test channel, a temporary unsent reply under an editable
+two-file parent was checked after hiding the keyboard. The collapsed
+composer omitted the broadcast checkbox. The portable adapter rejected
+a different expected string, matched the exact draft and rechecked the
+parent link. Only the temporary text was cleared; the composer was
+verified empty before leaving. This was a direct adapter check, not an
+end-to-end fresh MCP grant replay or evidence of cross-device persistence.
+Sending still requires the native broadcast check.
+
+A second Android run left the thread after one synthetic draft fill,
+reopened the same two-file parent via the channel and verified its native
+link again. A separate Python process using the portable Android adapter
+matched the unsent text and thread link. After clearing only the matching
+test draft, another exit and re-entry confirmed an empty composer. The
+channel composer was empty and no send was invoked. Both visits used the
+same Android app session. This is not evidence of cross-device sync,
+process restart persistence in Slack, or a full MCP grant round trip.

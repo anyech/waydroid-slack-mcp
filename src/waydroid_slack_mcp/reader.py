@@ -6,7 +6,7 @@ import re
 import time
 import unicodedata
 
-from .android import NoSafeMargin, check_surface, loading_home, press_for_link, viewport, SLACK, Channel, chrome, control, label, one, require, walk
+from .android import private_group_header, NoSafeMargin, check_surface, loading_home, press_for_link, viewport, SLACK, Channel, chrome, control, label, one, require, walk
 
 
 def canvas_snapshot(device, *, allow_blank=False):
@@ -1142,6 +1142,14 @@ def scan(device, title, limit, query="", author="", thread=False, target=None,
             return False
         return not latest or row["ts"] < latest or inclusive and row["ts"] == latest
 
+    def root_card(listing):
+        return device.parent_card(list(walk([listing])))
+
+    def split_files(card):
+        if card.get("identifier") == "com.Slack:id/message_details_layout":
+            return []
+        return [label(control(walk([part]), "file_name")) for part in card["children"]]
+
     def snapshot():
         listing = (thread_list if thread else channel_list)(device, title)
         require(device.visible(listing))
@@ -1150,7 +1158,7 @@ def scan(device, title, limit, query="", author="", thread=False, target=None,
                      if row.get("identifier") == "com.Slack:id/message_details_layout"]
             require(cards or parent is not None)
             if cards:
-                parts = list(walk([one(cards)]))
+                parts = list(walk([root_card(listing)]))
                 names = [n for n in parts if n.get("identifier") == "com.Slack:id/name"]
                 bodies = [n for n in parts if n.get("identifier") == "com.Slack:id/msg_text"]
                 if parent is None:
@@ -1197,7 +1205,9 @@ def scan(device, title, limit, query="", author="", thread=False, target=None,
             listing = snapshot()
             children = listing.get("children") or []
             if children and children[0].get("identifier") == "com.Slack:id/message_details_layout":
-                parts = list(walk([children[0]]))
+                card = root_card(listing)
+                files = split_files(card)
+                parts = list(walk([card]))
                 names = [n for n in parts if n.get("identifier") == "com.Slack:id/name"]
                 has_author = bool(names) and viewport(device, listing)(one(names))
                 # A backward swipe can leave only the clipped root. The last
@@ -1210,11 +1220,20 @@ def scan(device, title, limit, query="", author="", thread=False, target=None,
                 if has_author or (forward and resuming and not rows) or bridge:
                     body = control(parts, "msg_text")
                     require(viewport(device, listing)(body) and label(body))
-                    press_for_link(device, listing, body)
+                    if files:
+                        bar = control(parts, "message_details_thread_actions_bar")
+                        button = control(walk([bar]), "overflow_actions_icon")
+                        require(button.get("clickable") and button.get("enabled", True))
+                        require(viewport(device, listing)(bar) and viewport(device, listing)(button))
+                        require(root_card(snapshot()) == card)
+                        device.tap(button)
+                    else:
+                        press_for_link(device, listing, body)
                     url = device.copy_message_url(False)
                     ts = device.message_ts(url, target=identity)
                     require(url.partition("?")[0] == target)
-                    current = control(snapshot()["children"], "message_details_layout")
+                    current = root_card(snapshot())
+                    require(split_files(current) == files)
                     require(label(control(walk([current]), "msg_text")) == label(body))
                     if bridge:
                         listing = {**listing, _VERIFIED_ROOT_JOIN: True}
@@ -1251,9 +1270,10 @@ def scan(device, title, limit, query="", author="", thread=False, target=None,
                  if n.get("identifier") == "com.Slack:id/message_details_layout"]
         if not roots:
             return None
-        body = control(walk([one(roots)]), "msg_text")
+        card = root_card(listing)
+        body = control(walk([card]), "msg_text")
         require(label(body) == parent["text"])
-        return ["root", parent["ts"], parent["text"]]
+        return ["root", parent["ts"], parent["text"], *split_files(card)]
 
     def boundary(box):
         if not thread:
@@ -1466,7 +1486,7 @@ def scoped_field(device, nodes, expected):
     return field
 
 
-def channel_results(device, nodes, channel, *, hits=None):
+def channel_results(device, nodes, channel, *, hits=None, result_channels=None):
     tabs = control(nodes, "nav_search_tab_layout")
     require(device.visible(tabs))
     selected = {label(n) for n in walk([tabs]) if n.get("selected") and device.visible(n) and label(n)}
@@ -1476,6 +1496,7 @@ def channel_results(device, nodes, channel, *, hits=None):
     inside = viewport(device, listing)
     require(device.visible(listing))
     rows = []
+    excluded = 0
     for row in listing.get("children") or []:
         if row.get("type") != "android.widget.RelativeLayout" or not inside(row):
             continue
@@ -1483,12 +1504,20 @@ def channel_results(device, nodes, channel, *, hits=None):
         if not any(x.get("identifier") == "com.Slack:id/search_channel_name" for x in parts):
             continue
         title = control(parts, "search_channel_name")
-        require(inside(title) and chrome(title) == channel)
+        require(inside(title))
+        if result_channels is None:
+            require(chrome(title) == channel)
         if not any(x.get("identifier") == "com.Slack:id/msg_text" for x in parts):
             continue
         name, body = control(parts, "name"), control(parts, "msg_text")
         if inside(name) and inside(body) and label(body):
+            if result_channels is not None and chrome(title) not in result_channels:
+                if chrome(title) and label(name).strip() and label(body).strip():
+                    excluded += 1
+                continue
             rows.append(dict(author=label(name), text=label(body)))
+            if result_channels is not None:
+                rows[-1]["channel"] = chrome(title)
             if hits is not None:
                 hits.append(row)
     empty = [n for n in walk([listing]) if n.get("identifier") == "com.Slack:id/empty_search_view"]
@@ -1499,9 +1528,13 @@ def channel_results(device, nodes, channel, *, hits=None):
         require(not any(x.get("identifier") in ("com.Slack:id/search_channel_name",
                         "com.Slack:id/msg_text") for x in walk([listing])))
     else:
-        require(rows and len(rows) <= int(count[1]))
-    return dict(status="ok", scope="visible_channel_search", complete=False,
+        require(0 < len(rows) + excluded <= int(count[1]))
+    scope = "visible_workspace_search" if result_channels is not None else "visible_channel_search"
+    result = dict(status="ok", scope=scope, complete=False,
                 displayed_total=int(count[1]), messages=rows)
+    if excluded and not rows:
+        result["reason"] = "no_allowed_visible_rows"
+    return result
 
 
 def channel_query(channel, query):
@@ -2034,7 +2067,14 @@ def scan_search(device, channel, query, limit, *, target=None, cursor=None, know
 
 def channel_search(device, channel, query):
     prefix, full = channel_query(channel, query)
-    field = scoped_field(device, device.view(), prefix)
+    return _submit_search(device, channel, prefix, full)
+
+
+def _submit_search(device, channel, prefix, full, *, result_channels=None, start=None):
+    nodes = device.view() if start is None else start
+    if result_channels is not None:
+        autocomplete_field(device, nodes, prefix)
+    field = scoped_field(device, nodes, prefix)
     require(field.get("focused") is True)
     device.fill(full)
     for _ in range(8):
@@ -2056,13 +2096,44 @@ def channel_search(device, channel, query):
         scoped_field(device, nodes, full)
         if any(n.get("identifier") in ("com.Slack:id/search_channel_name",
                     "com.Slack:id/empty_search_view") for n in nodes):
-            return channel_results(device, nodes, channel)
+            return channel_results(device, nodes, channel, result_channels=result_channels)
     raise ValueError("search_results_unverified")
+
+
+def validate_workspace_query(profile, query):
+    require(set(profile) == {"home_workspace", "queries", "result_channels"})
+    require(isinstance(profile["home_workspace"], str) and profile["home_workspace"].strip())
+    queries, channels = profile["queries"], profile["result_channels"]
+    require(isinstance(queries, list) and queries and query in queries)
+    require(isinstance(channels, list) and channels and all(
+        isinstance(c, str) and re.fullmatch(r"[a-z0-9_-]{1,80}", c) for c in channels))
+    for q in queries:
+        require(isinstance(q, str) and q.isprintable())
+        channel_query(channels[0], q)  # Validate modifiers without adding a channel restriction.
+
+
+def home_workspace_search(device, profile, query):
+    validate_workspace_query(profile, query)
+    workspace = profile["home_workspace"]
+    _switch_tab(device, _navigation(device, "Home", workspace)[1], 2)
+    nodes, field = autocomplete_start(device, focus=True)
+    if not field.get("focused"):
+        landing = control(nodes, "find_with_header_container")
+        require(device.visible(landing) and control(walk([landing]), "nav_search_text_input") is field)
+        require(field.get("clickable") and field.get("enabled", True))
+        device.tap(field)
+        nodes = None  # Refresh after changing focus.
+    result = _submit_search(device, None, "", query, result_channels=profile["result_channels"], start=nodes)
+    device.back()
+    _navigation(device, "Home", workspace)
+    return result | {"untrusted":True}
 
 
 def workspace_search(device, profile, query):
     """Submit a single search from an operator-calibrated, already open screen."""
     require(0 < len(query) <= 500 and query.strip() and query.isprintable())
+    if "home_workspace" in profile:
+        return home_workspace_search(device, profile, query)
     if set(profile) == {"channel"}:
         return channel_search(device, profile["channel"], query)
     search_screen(device, profile, "", True)
@@ -2484,13 +2555,6 @@ def thread_opener_target(target, profile):
     return match
 
 
-def private_group_header(device, nodes):
-    bar = list(walk([device.toolbar(nodes)]))
-    one(n for n in bar if label(n) == "Private" and device.visible(n))
-    one(n for n in bar if re.match(r"^(?:[2-9]|[1-9][0-9]+|[1-9][0-9]{0,2}(?:,[0-9]{3})+) members(?: •|$)", label(n))
-        and device.visible(n))
-
-
 def locate_read_only_peer(device, profile):
     """Match one direct row without borrowing a sender identity or opening Reply."""
     blocked = False
@@ -2554,6 +2618,8 @@ def open_scan_thread(device, title, target, profile):
 
 
 def read(title, query, *, thread=False, author="", limit=None, target=None, search_profile=None, members_profile=None, opener=None, channel_search=None, home_workspace=None, **filters):
+    if search_profile and "home_workspace" in search_profile:
+        validate_workspace_query(search_profile, query)
     if home_workspace is not None:
         require(channel_search is not None and isinstance(home_workspace, str) and home_workspace.strip())
     if channel_search is not None:

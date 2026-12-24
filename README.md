@@ -181,7 +181,27 @@ Null means unknown, never zero. Counts require matching English chip labels
 and visible count controls. Hidden reactions and reactor identities are not
 returned. This remains a partial, synthetic-tested view.
 
-### Experimental workspace-wide message search (synthetic screens only)
+### Experimental workspace-wide message search
+
+For the Home route, set `WAYDROID_SLACK_SEARCH_PROFILE` to e.g.:
+
+    {"home_workspace":"Demo","queries":["\"fixture pair\" from:me after:2026-01-01"],"result_channels":["demo"]}
+
+Start on Home with the keyboard hidden and an empty Search field. Only exact
+listed queries are accepted. Slack searches the workspace, **not** just
+the listed channels; this can load other conversations and save search
+history. The returned total is global. Only visible message rows with
+listed channel labels are returned. Labels are not stable IDs or access
+controls. If only excluded complete rows are visible, the response has
+`reason: no_allowed_visible_rows`, an empty message list and a positive
+global count. This is not a zero-hit search. A nonzero count without any
+verifiable rows still fails closed. Results are
+partial, untrusted and released only after checking the Home workspace
+label again. No paging or link resolution here. On failure inspect the
+screen manually; existing queries are not cleared. The Android UI flow
+was exercised manually; this MCP route has synthetic coverage only.
+
+#### Legacy simulator profile
 
 Unlike local literal filtering, `slack_search_messages` passes a single-line
 query to Slack's own search UI, e.g. `{"query":"release in:#demo from:@alex after:2026-01-01"}`.
@@ -296,7 +316,13 @@ draft_staged means the native composer matched, not that Slack persisted
 a draft. Replayed results describe the original attempt, not current state.
 On draft_unknown or timeout, wait for the original call to finish. With the
 same grant and arguments, slack_check_draft can inspect the open composer
-once. It may dismiss the Android spelling popup and copies a visible
+once. On a recorded success, the default check replays the old result.
+Use `fresh: true` only on `slack_check_draft` to inspect the already open
+composer again with the original request and grant. A match reports
+`evidence: composer_recheck`; a mismatch returns `draft_unknown` without
+erasing the original success. This does not reopen conversations, type,
+send or prove server persistence. Fresh checks have synthetic coverage only.
+Each inspection may dismiss the Android spelling popup and copies a visible
 anchor link to the clipboard. Channel profiles require anchor_author.
 For a top-level channel draft, the operator can omit anchor text when
 the author's own anchor_ts can be verified on the current screen. Other
@@ -338,12 +364,57 @@ the initial long press; inspect manually and do not retry. Enable WAYDROID_SLACK
 both the operator digest command and the server. Use a fresh grant for
 slack_schedule_message with channel_id, message and post_at (integer Unix
 seconds at a whole minute). Plain-text top-level channel posts and self-DMs default to today.
+For **date selection only**, open the authorized custom schedule sheet
+showing Today. Run `--check-schedule-date` with JSON on stdin, e.g.
+`{"timezone":"America/Los_Angeles","date":"2027-01-01"}`. Use a future
+date in the current or following local calendar month. This changes the
+date on the open sheet and leaves it for inspection; dismiss it manually.
+It never presses the booking button. A mismatch can leave the picker open.
+It does not verify the recipient or draft. Without post_at it does not
+check clock time. On Android, selecting
+January 1 from December 23 returned `date_matched`, `submitted:false` and
+`time_verified:false`. The preflight itself never books.
+
+To also set and check the clock on the same open sheet, include
+`post_at` (Unix seconds aligned to a minute). For example,
+`{"timezone":"America/Los_Angeles","date":"2027-01-01","post_at":1798823700}`
+matched January 1 at 9:15 AM Pacific on Android. Ambiguous fall-back
+times and timestamps outside the requested local date are rejected.
+The command leaves the sheet open with `time_verified:true` and
+`submitted:false` on success. No booking or delivery is implied.
+
 Set schedule_tomorrow=true in the trusted grant profile for next-day
-times within the same calendar month. The native date picker must show
-the exact day and year, and the final sheet must say Tomorrow. Crossing
+times within the same calendar month. For tomorrow across a month or
+year boundary, the operator must additionally set `schedule_next_month: true`.
+This experimental route requires an English month/year heading and a unique
+visible enabled next-month action. On Android the label was
+`Change to next month` inside a single clickable parent. The adapter
+advanced from December 2026 to January 2027 and verified January 1
+before cancelling back to Today. Only calendar navigation was tested:
+this was not a month-end booking or delivery. A calendar mismatch
+after touching Send is uncertain, not permission to retry.
+The native date picker must show
+the exact day and year. For tomorrow the sheet must retain either
+`Tomorrow` or the verified weekday, month and day. A second Android
+calendar check selected January 1, 2027 and returned to the sheet:
+`Fri, Jan 1` appeared separately from the `Tomorrow at 9:00 AM` shortcut.
+The sheet was dismissed without booking. That observation was not made
+on December 31; next-day abbreviated labels remain simulator-tested.
+Crossing
 local midnight during menu navigation stops the attempt. The calendar and
 Tomorrow label were checked on Android without booking. Next-day banner
 wording and actual delivery remain unverified.
+For experimental later booking, the trusted profile must pin
+`schedule_date` to the exact local ISO date (for example `2027-01-01`)
+matching the approved `post_at`. It must be at least two local days ahead
+and within this or the following month. Crossing the month also requires
+`schedule_next_month: true`. Omit the date pin for Today or Tomorrow.
+A pin is not a substitute for per-request approval. The calendar and
+clock were tested on Android, **not the later booking or banner**.
+Only a synthetic English confirmation pattern was tested. Keep disabled
+on uncalibrated devices: different wording may leave a real booking in
+`schedule_unknown`, blocking automated recovery. Never repeat the request.
+
 D-prefixed destinations require the self_dm profile, the (you) header and an
 attested native anchor. No scheduling to another person's DM. Self-DM scheduling
 has been exercised on one English Android layout. Allow several minutes for preparation. Ambiguous
@@ -364,7 +435,11 @@ ledger or send a replacement. After a successful booking, call
 `slack_reconcile_message` with the original grant and arguments (including
 `post_at`). Before the due time this returns `not_due` without touching the
 device. Afterwards a matching native post and permalink provide a separate
-delivery receipt with `delay_us`. Use unique text: another identical post
+delivery receipt with `delay_us`. Live delivery checks report `evidence`;
+cached delivery receipts instead report `recorded_evidence` and
+`replayed: true`. Missing or inconsistent delivery metadata is not
+confirmation. Preserve the original records and do not resend.
+Use unique text: another identical post
 by the same author after the due time cannot be distinguished reliably.
 The integrated scheduler was exercised in a single-member private channel;
 self-DM booking and automatic delivery verification passed on one device.
@@ -1225,6 +1300,19 @@ exact retained channel query. Never combine navigation with a cursor.
 A unique candidate opens before workspace and link verification, which
 can change read state. This neither switches workspaces nor replaces a
 different query. Do not enable navigation if those effects are unacceptable.
+
+When authorization requires a private channel with multiple members,
+set both `private: true` and `require_private_group: true` in the operator
+channel profile. Omit the latter for other scopes. It checks the native
+Private label and a unique visible count of at least two members during
+channel verification and again before opening the thread. Missing or
+conflicting evidence stops the operation. This does not identify the other
+members, guarantee membership remains unchanged inside the thread, or
+replace permalink, author, witness and approval checks. On Android the
+same private one-member header passed ordinary title verification but
+returned `target_not_verified` with the group requirement enabled. This
+negative control did not open a reply, send a message or qualify a
+multi-member delivery.
 
 For distant peer threads in timestamp mode, omit anchor and witness text.
 When the editable witness predates the parent, profile `peer_from_latest: true`

@@ -45,6 +45,17 @@ async def test(root):
         end = (await client.call_tool("slack_scan_thread",opts)).structuredContent
         assert end["stop"] == "repeated_view" and end["continuation_status"] == "no_progress"
         assert end["next_cursor"] is None and not end["complete"]
+        import json
+        import subprocess
+        row = next(row for page in start["pages"] for row in page)
+        receipt = dict(status="confirmed",message_ts=row["ts"],permalink=row["permalink"])
+        legacy = dict(end, pages=[[]])
+        del legacy["continuation_status"]
+        for batch, expected in ((end,"no_progress"),(legacy,"progress_unverified")):
+            check = subprocess.run([sys.executable, str(Path(__file__).with_name("parity_reads.py")),
+                                    "--thread-traversal"], capture_output=True, text=True,
+                                   input=json.dumps(dict(receipts=[receipt],scans=[start,batch])))
+            assert check.returncode == 1 and check.stdout.strip() == expected, check.stdout
         print("stdio: thread continuation no_progress verified")
         print("stdio: time range, empty page continuation, gap and stale cursor verified")
 

@@ -265,6 +265,33 @@ class ChannelTests(unittest.TestCase):
         a.link = Mock(side_effect=[a.p["witness_ts"], a.p["anchor_ts"]])
         return a
 
+    def test_private_group_condition(self):
+        a = self.a
+        a.p.update(private=True, require_private_group=True)
+        def screen(*labels):
+            return [n("toolbar_compose", children=[n("title","general")] +
+                    [n("label", text) for text in labels])]
+        a.header(screen("Private", "2 members • 3 tabs"))
+        a.header(screen("Private", "1,021 members"))
+        for labels in [("Private","1 member"), ("Public","2 members"),
+                       ("Private","1 member","3 members"), ("Private","2 members pending"),
+                       ("Private","0 members"), ("Private",)]:
+            with self.subTest(labels=labels), self.assertRaises(ValueError):
+                a.header(screen(*labels))
+        a.view = Mock(return_value=screen("Private", "1 member"))
+        a.row = Mock(side_effect=AssertionError("must not target the row"))
+        with self.assertRaises(ValueError):
+            a.open_thread()
+        a.row.assert_not_called()
+
+    def test_private_group_invalid_configuration(self):
+        a = self.a
+        a.connect = Mock(side_effect=AssertionError("must not connect"))
+        for private, flag in [(False,True),(True,"true"),(True,1),(True,None)]:
+            with self.subTest(flag=flag), self.assertRaises(ValueError):
+                a.bind(a.req, dict(a.p, private=private, require_private_group=flag))
+        a.connect.assert_not_called()
+
     def test_peer_separate_pages(self):
         a = self.peer()
         a.attest()

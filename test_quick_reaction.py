@@ -154,3 +154,43 @@ class QuickReaction(unittest.TestCase):
                 else:
                     d.adb.assert_not_called()
                     d.quick_button.assert_not_called()
+
+class FinalReactionFrame(unittest.TestCase):
+    def test_unchanged_chip_requires_original_message(self):
+        from copy import deepcopy
+        from waydroid_slack_mcp.android import walk
+        for case in ("same","body","author","detached","selected","channel"):
+            with self.subTest(case=case):
+                d=Channel()
+                d.size=(780,838)
+                d.p=dict(channel="demo",anchor_author="Alex",anchor="post",author="Me",
+                         ids={"reaction":"com.Slack:id/chip"})
+                d.req=dict(emoji="eyes",ts="1700000000.000001")
+                d.unlocked=Mock()
+                d.foreground=Mock(return_value="com.Slack")
+                d._dispatch_tap=Mock()
+                chip=dict(n("chip","eyes emoji, 1 reaction"),ref="@e9",clickable=True,selected=False)
+                row=n("message_layout",children=[n("name","Alex"),n("msg_text","post"),chip])
+                tree=[n("toolbar_compose",children=[n("title","demo")]),
+                      n("messages_list",children=[row]),n("message_input_field")]
+                d.view=Mock(return_value=list(walk(tree)))
+                final=deepcopy(tree)
+                parts=final[1]["children"][0]["children"]
+                if case=="body":
+                    parts[1]["text"]="other"
+                elif case=="author":
+                    parts[0]["text"]="other"
+                elif case=="detached":
+                    final.append(parts.pop())
+                elif case=="selected":
+                    parts[2]["selected"]=True
+                elif case=="channel":
+                    final[0]["children"][0]["text"]="other"
+                d.cli=Mock(return_value={"elements":final})
+                if case=="same":
+                    d.submit()
+                    d._dispatch_tap.assert_called_once_with("@e9",False)
+                else:
+                    with self.assertRaises(ValueError):
+                        d.submit()
+                    d._dispatch_tap.assert_not_called()

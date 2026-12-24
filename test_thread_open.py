@@ -223,3 +223,41 @@ class ThreadDiscovery(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(server.configured_thread_opener(value,URL))
         self.assertIsNone(server.configured_thread_opener(valid,URL+"?x"))
         self.assertEqual(server.configured_thread_opener(valid,URL),PROFILE)
+
+class SplitParent(unittest.TestCase):
+    def test_two_file_parent(self):
+        from waydroid_slack_mcp.android import walk
+        from copy import deepcopy
+        for case in ("ok","author","body","gap","spacing","missing","reordered","changed"):
+            with self.subTest(case=case):
+                d=Channel()
+                d.size=(780,838)
+                d.p=dict(channel="demo",private=True,author="Alex",anchor_author="Alex",anchor="root")
+                def content(name):
+                    return n("message_details_content",children=[n("file_frame_layout",children=[n("file_name",name)])])
+                a=n("message_details_layout",children=[n("message_details_header",children=[n("name","Alex")]),content("a.html")])
+                a["children"][1]["children"].append(n("msg_text","root"))
+                button=dict(n("overflow_actions_icon"),clickable=True)
+                b=n("message_details_layout",children=[content("b.html"),n("reactions_layout"),
+                    n("message_details_thread_actions_bar",children=[button])])
+                b["rect"]["y"]=21 if case=="spacing" else a["rect"]["y"]+a["rect"]["height"]
+                if case=="author": b["children"].append(n("name","Alex"))
+                if case=="body": b["children"].append(n("msg_text","root"))
+                if case=="missing": b["children"][0]["children"].clear()
+                items=[a,b]
+                if case=="gap": items.insert(1,n("message_layout"))
+                if case=="reordered": items.reverse()
+                nodes=list(walk([n("toolbar_subtitle",d.subtitle()),n("replies_list",children=items)]))
+                fresh=deepcopy(nodes)
+                if case=="changed":
+                    next(x for x in fresh if x.get("text")=="b.html")["text"]="c.html"
+                d.view=Mock(return_value=fresh)
+                d.tap,d.copy_timestamp=Mock(),Mock(return_value="1700000000.000001")
+                if case=="ok":
+                    self.assertTrue(d.parent_complete(nodes))
+                    self.assertEqual(d.thread_link(nodes),"1700000000.000001")
+                    d.tap.assert_called_once_with(button)
+                else:
+                    with self.assertRaises(ValueError):
+                        d.thread_link(nodes)
+                    d.tap.assert_not_called()

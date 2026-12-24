@@ -31,6 +31,9 @@ async def test(root):
             evidence = verified.structuredContent
             assert evidence["status"] == "confirmed" and evidence["delay_us"] == 654321
             assert evidence["replayed"] == replay
+            source = "recorded_evidence" if replay else "evidence"
+            assert evidence[source] == "native_ui_reconcile"
+            assert ("evidence" in evidence) != replay
     assert (root / "read").read_text() == "one"
     assert (root / "attempt").read_text() == "one"
     print("Scheduled once, changed time and immediate send rejected")

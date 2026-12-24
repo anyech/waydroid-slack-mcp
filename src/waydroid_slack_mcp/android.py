@@ -447,10 +447,22 @@ class Android:
         elements = self.cli("dump", "ui")["elements"]
         current = one(node for node in walk(elements) if node.get("ref") == ref)
         require(current == n and current.get("enabled", True))
+        reaction_row = getattr(self, "_reaction_row", None)
+        if reaction_row is not None and getattr(self, "_before_dispatch", None) is not None:
+            nodes = list(walk(elements))
+            self.empty(nodes)
+            row = self.row(nodes, self.p["anchor"], self.anchor_author())
+            require(row == reaction_row and self.reaction_chip(row, False) is current)
+        schedule_frame = getattr(self, "_schedule_frame", None)
+        if schedule_frame is not None:
+            require(schedule_frame(list(walk(elements))) is current)
+        reply_menu = getattr(self, "_reply_menu", None)
+        if reply_menu is not None:
+            require(self.reply_menu_actions(list(walk(elements))) == reply_menu)
         listing = getattr(self, "_card_menu_listing", None)
         if listing is not None:
             # An unchanged timestamp ref can belong to a different message.
-            frame = control(walk(elements), "messages_list")
+            frame = control(walk(elements), listing["identifier"].split("/")[-1])
             require(frame == listing and any(child is current for child in walk([frame])))
         require(self.foreground() == package)
         return ref
@@ -551,6 +563,9 @@ class Android:
 
     def field(self, nodes):
         self.identity(nodes, bool(self.req.get("thread_ts")))
+        return self.editor_node(nodes)
+
+    def editor_node(self, nodes):
         e = one(
             n
             for n in nodes
@@ -721,9 +736,13 @@ class Android:
     def submit(self):
         deadline = getattr(self, "deadline", None)
         require(deadline is None or time.time() < deadline)
-        button = self.ready()
-        require(deadline is None or time.time() < deadline)
-        guarded_tap(self, button, deadline, first=True)
+        self._reaction_row = None
+        try:
+            button = self.ready()
+            require(deadline is None or time.time() < deadline)
+            guarded_tap(self, button, deadline, first=True)
+        finally:
+            self._reaction_row = None
 
     def verify(self):
         time.sleep(1)
@@ -850,12 +869,12 @@ class SelfDM(NativeComposer, Android):
 
     def press_card_menu(self, row, u, list_id):
         parts = list(walk([row]))
-        if list_id != "messages_list" or not any(
+        if list_id not in ("messages_list", "replies_list") or not any(
             n.get("identifier") == "com.Slack:id/message_time" for n in parts
         ):
             return self.press_message(row, u, list_id)
         require(row.get("identifier") == "com.Slack:id/message_layout")
-        listing = control(u, "messages_list")
+        listing = control(u, list_id)
         require(any(child is row for child in listing["children"]))
         header = control(parts, "header_container")
         clock = control(parts, "message_time")
@@ -868,7 +887,7 @@ class SelfDM(NativeComposer, Android):
         rect = clock["rect"]
         require(author["rect"]["x"] + author["rect"]["width"] < rect["x"])
         require(rect["y"] + rect["height"] <= body["rect"]["y"])
-        require(control(self.view(), "messages_list") == listing)
+        require(control(self.view(), list_id) == listing)
         self._card_menu_listing = listing
         try:
             self.tap(clock, True)
@@ -942,6 +961,16 @@ class SelfDM(NativeComposer, Android):
             body = control(walk([row]), "msg_text")
             return press_for_link(self, control(u, "messages_list"), body, require_margin=True)
         req = getattr(self, "req", {})
+        profile = getattr(self, "p", {})
+        if (isinstance(self, Channel) and profile.get("anchor_author")
+                and profile["anchor_author"] != profile.get("author")
+                and (req.get("thread_ts") or set(req) == {"channel_id"})):
+            listing = control(u, "messages_list")
+            if row["rect"]["height"] < listing["rect"]["height"]:
+                # A short peer or witness row's left gutter may open a profile.
+                margin_required(any(n.get("identifier") == "com.Slack:id/message_time"
+                                    for n in walk([row])))
+                return self.press_card_menu(row, u, "messages_list")
         if req.get("files") and not req.get("thread_ts"):
             parts = list(walk([row]))
             names = [label(n) for n in parts if n.get("identifier") == "com.Slack:id/file_name"]
@@ -1018,11 +1047,36 @@ class SelfDM(NativeComposer, Android):
         self.row(self.view(), text, author)
         return ts
 
+    def parent_card(self, nodes):
+        cards = [n for n in nodes if n.get("identifier") == "com.Slack:id/message_details_layout"]
+        if len(cards) != 2 or not isinstance(self, Channel):
+            return one(cards)
+        # Slack can render a second attachment as a headerless continuation.
+        first, last = cards
+        rows = control(nodes, "replies_list")["children"]
+        require(len(rows) >= 2 and rows[0] is first and rows[1] is last)
+        r, t = first["rect"], last["rect"]
+        require(self.visible(first) and self.visible(last) and r["x"] == t["x"]
+                and r["width"] == t["width"] and r["y"] + r["height"] == t["y"])
+        for card, keys in ((first, ["message_details_header", "message_details_content"]),
+                           (last, ["message_details_content", "reactions_layout",
+                                   "message_details_thread_actions_bar"])):
+            require([n.get("identifier") for n in card["children"]] ==
+                    ["com.Slack:id/" + key for key in keys])
+            content = control(card["children"], "message_details_content")
+            frame = control(walk([content]), "file_frame_layout")
+            require(label(control(walk([frame]), "file_name")).strip())
+        control(walk([first]), "name")
+        control(walk([first]), "msg_text")
+        for key in ("name", "msg_text", "message_details_thread_actions_bar"):
+            control(walk(cards), key)
+        return {"children": cards, "rect": dict(r, height=r["height"] + t["height"])}
+
     def thread_link(self, nodes):
         # Use the native parent action bar, never the body or a guessed gap.
         self.issue = "thread_menu_unavailable"
         self.parent(nodes)
-        parent = control(nodes, "message_details_layout")
+        parent = self.parent_card(nodes)
         scrolled = False
         for attempt in range(10):
             if any(n.get("identifier") == "com.Slack:id/message_details_thread_actions_bar"
@@ -1046,7 +1100,7 @@ class SelfDM(NativeComposer, Android):
             nodes = self.view()
             self.empty(nodes)
             self.parent_complete(nodes)  # Reject any conflicting author, text or channel.
-            parent = control(nodes, "message_details_layout")
+            parent = self.parent_card(nodes)
             require(label(control(walk([parent]), "msg_text")) == self.p["anchor"])
             scrolled = True
         bar = control(walk([parent]), "message_details_thread_actions_bar")
@@ -1059,7 +1113,7 @@ class SelfDM(NativeComposer, Android):
             self.parent_complete(current)
         else:
             self.parent(current)
-        require(control(current, "message_details_layout") == parent)
+        require(self.parent_card(current) == parent)
         self.tap(button)
         return self.copy_timestamp(self.anchor_author() == self.p["author"])
 
@@ -1130,7 +1184,7 @@ class SelfDM(NativeComposer, Android):
 
     def parent(self, nodes):
         require(chrome(control(nodes, "toolbar_subtitle")) == self.subtitle())
-        parent = list(walk([control(nodes, "message_details_layout")]))
+        parent = list(walk([self.parent_card(nodes)]))
         require(label(control(parent, "msg_text")) == self.p["anchor"])
         require(label(control(parent, "name")) == self.anchor_author())
 
@@ -1226,7 +1280,7 @@ class SelfDM(NativeComposer, Android):
         if not cards:
             control(nodes, "replies_list")
             return False
-        parts = list(walk([one(cards)]))
+        parts = list(walk([self.parent_card(nodes)]))
         complete = True
         for key, expected in (
             ("name", self.anchor_author()),
@@ -1306,8 +1360,34 @@ class SelfDM(NativeComposer, Android):
         else:
             control(nodes, "replies_list")
 
+    def reply_menu_actions(self, nodes):
+        if any(n.get("identifier") == "com.Slack:id/profile_recyclerView" for n in nodes):
+            self.issue = self.verify_stage = "message_menu_opened_profile"
+            raise ValueError(self.issue)
+        actions = exact(nodes, "Reply"), exact(nodes, "Copy link to message")
+        for action in actions:
+            require(self.visible(action) and action.get("enabled", True))
+            require(action.get("identifier") not in ("com.Slack:id/msg_text", "com.Slack:id/name"))
+        for row in nodes:
+            if row.get("identifier") in ("com.Slack:id/message_layout", "com.Slack:id/message_details_layout"):
+                require(not any(n is action for n in walk([row]) for action in actions))
+        return actions
+
+    def tap_reply_menu(self):
+        menu = self.message_menu(False)
+        self.issue = "message_menu_unverified"
+        actions = self.reply_menu_actions(menu)
+        self._reply_menu = actions
+        try:
+            self.tap(actions[0])
+        finally:
+            self._reply_menu = None
+        self.issue = None
+
     def open_thread(self, readback=False):
         u = self.view()
+        if self.p.get("require_private_group"):
+            self.header(u)
         row = self.row(u, self.p["anchor"], self.anchor_author())
         if (
             readback
@@ -1317,7 +1397,7 @@ class SelfDM(NativeComposer, Android):
             )
         ):
             self.press_parent(u, row)
-            self.tap(exact(self.view(), "Reply"))
+            self.tap_reply_menu()
             self.hide_keyboard()
             self.thread_context(self.view())
             return
@@ -1347,7 +1427,7 @@ class SelfDM(NativeComposer, Android):
             self.tap(count)
         else:
             self.press_parent(u, row)
-            self.tap(exact(self.view(), "Reply"))
+            self.tap_reply_menu()
         u = self.view()
         self.empty(u)
         self.reveal_parent(u)
@@ -1521,6 +1601,9 @@ class SelfDM(NativeComposer, Android):
         raise ValueError("target_not_verified")
 
     def bind(self, req, p):
+        if "require_private_group" in p:
+            require(isinstance(self, Channel) and p["require_private_group"] is True
+                    and p.get("private") is True)
         if isinstance(self, Channel) and req.get("stage_draft") and not (
             isinstance(p.get("anchor_author"), str) and p["anchor_author"].strip()
         ):
@@ -1670,6 +1753,8 @@ class SelfDM(NativeComposer, Android):
             re.fullmatch(r"com\.Slack:id/\w+", expected)
             and chip.get("identifier") == expected
         )
+        if not selected:
+            self._reaction_row = row
         return chip
 
     def attest(self):
@@ -1796,7 +1881,18 @@ class SelfDM(NativeComposer, Android):
 
         def inspect():
             nodes = self.composer_view()
-            require(self.field(nodes)["text"] == req["text"] and not self.chips(nodes))
+            if (isinstance(self, Channel) and req.get("thread_ts") and
+                    not any(n.get("identifier") == "com.Slack:id/broadcast_checkbox" for n in nodes)):
+                # The collapsed thread editor hides broadcast controls. Only
+                # inspect draft text here; never use this branch for sending.
+                require(not req.get("reply_broadcast"))
+                self.parent(nodes)
+                control(nodes, "replies_list")
+                editor = self.editor_node(nodes)
+                require(self.visible(editor) and editor is control(nodes, "message_input_field"))
+            else:
+                editor = self.field(nodes)
+            require(editor["text"] == req["text"] and not self.chips(nodes))
             return nodes
 
         nodes = inspect()
@@ -2030,6 +2126,14 @@ class SelfDM(NativeComposer, Android):
                           and label(n) == self.req["text"] for n in walk([r])))
         require(self.reply_signature(row) == signature)
 
+    def press_reply_evidence(self, body, nodes):
+        if getattr(self, "req", {}).get("files") and self.p.get("anchor_author") and self.anchor_author() != self.p["author"]:
+            listing = control(nodes, "replies_list")
+            row = one(message_cards(listing, self.req["text"]))
+            if any(n.get("identifier") == "com.Slack:id/message_time" for n in walk([row])):
+                return self.press_card_menu(row, nodes, "replies_list")
+        self.press_message(body, nodes, "replies_list")
+
     def confirm_reply(self, u):
         self.verify_stage = "reply_search"
         if getattr(self, "by_timestamp", False):
@@ -2101,6 +2205,36 @@ class SelfDM(NativeComposer, Android):
     def verify(self):
         self.verify_stage = "reopen"
         time.sleep(2)
+        target = self.req.get("thread_ts")
+        if (isinstance(self, Channel) and target and self.req.get("files")
+                and not self.req.get("reply_broadcast") and self.p.get("auto_open")
+                and self.p.get("anchor_author") and self.anchor_author() != self.p["author"]
+                and getattr(self, "thread_bound", None) == target == self.p["anchor_ts"]):
+            self.hide_keyboard()
+            nodes = self.view()
+            # With a known workspace and no parent card, use the existing
+            # channel re-entry path instead of scrolling an unbounded thread.
+            has_parent = any(n.get("identifier") == "com.Slack:id/message_details_layout" for n in nodes)
+            if (has_parent or not self.p.get("team")) and any(
+                    n.get("identifier") == "com.Slack:id/replies_list" for n in nodes):
+                self.verify_stage = "parent_lookup"
+                self.thread_context(nodes)
+                self.empty(nodes)
+                # A new attachment can scroll the parent header offscreen.
+                # The timestamp-bound reply scan below walks back to the reply.
+                if getattr(self, "by_timestamp", False):
+                    self.reveal_parent(nodes)
+                    self.empty(nodes)
+                require(self.thread_link(nodes) == target)
+                self.wait_clipboard()
+                current = self.view()
+                self.parent(current)
+                original = self.req
+                try:
+                    self.req = self.display_request(original, self.p)
+                    return self.confirm_reply(current)
+                finally:
+                    self.req = original
         self.reopen()
         self.verify_stage = None
         return self.readback()
@@ -2185,6 +2319,14 @@ class SelfDM(NativeComposer, Android):
         self.cleanup()
         self.verify_stage = None
         return True
+
+
+def private_group_header(device, nodes):
+    bar = [n for n in walk([device.toolbar(nodes)]) if device.visible(n)]
+    privacy = one(label(n) for n in bar if label(n) in ("Private", "Public"))
+    require(privacy == "Private")
+    count = one(label(n) for n in bar if re.match(r"^[0-9,]+ members?\b", label(n)))
+    require(re.fullmatch(r"(?:[2-9]|[1-9][0-9]+|[1-9][0-9]{0,2}(?:,[0-9]{3})+) members(?: • .+)?", count))
 
 
 class Channel(SelfDM):
@@ -2462,6 +2604,8 @@ class Channel(SelfDM):
             self.issue = None
 
     def check_header(self, u):
+        if self.p.get("require_private_group"):
+            private_group_header(self, u)
         bar = self.toolbar(u)
         require(self.visible(one(n for n in walk([bar]) if chrome(n) == self.title())))
         require(

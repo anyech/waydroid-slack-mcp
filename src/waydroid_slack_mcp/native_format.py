@@ -457,7 +457,7 @@ class NativeComposer:
     def reply_evidence(self, row):
         before = self.view()
         self.check_reply_card(before)
-        self.press_message(row, before, "replies_list")
+        self.press_reply_evidence(row, before)
         url = self.copy_message_url(True)
         after = self.view()
         self.thread_context(after)
