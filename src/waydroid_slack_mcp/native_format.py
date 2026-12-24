@@ -212,6 +212,14 @@ class NativeComposer:
         row = self.mention_row(handle, None)
         return label(control(walk([row]), "text_primary"))
 
+    def mention_editor(self, expected):
+        # The query can already equal the final text before Slack binds the mention.
+        self._mention_query = expected
+        try:
+            return self.editor(expected)
+        finally:
+            self._mention_query = None
+
     def mention_row(self, handle, name):
         from .android import label, require, walk
 
@@ -223,7 +231,7 @@ class NativeComposer:
         # Handle is validated ASCII. Never replace the entire rich editor.
         self.adb("shell", "input text " + handle)
         time.sleep(0.6)
-        require(self.editor(query + handle).get("focused"))
+        require(self.mention_editor(query + handle).get("focused"))
         for attempt in range(5):
             nodes = list(walk(self.cli("dump", "ui", "--full")["elements"]))
             try:
@@ -241,7 +249,7 @@ class NativeComposer:
         row = self.mention_row(handle, identity["name"])
         # A popup may vanish or reorder while the editor updates. Do not
         # send a stale coordinate to the conversation behind it.
-        require(self.editor(self.prefix + "@" + handle).get("focused"))
+        require(self.mention_editor(self.prefix + "@" + handle).get("focused"))
         nodes = walk(self.cli("dump", "ui", "--full")["elements"])
         current = self.candidate(nodes, identity["name"], handle)
         r = current["rect"]

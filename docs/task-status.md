@@ -53,11 +53,11 @@ and side effects for every applicable case, including negative controls.
 ### Structured content and integrations
 
 - **Canvas create, edit, share and export** — Partial: visible plain text; later persistence inconclusive. Verify stable document identity, sharing, durable edits and Markdown export.
-- **Lists create and read** — Open: entry visible. Verify typed schema creation and full readback.
-- **Lists update** — Open: verify metadata, columns, select colors and row changes by key and name.
-- **To-dos list** — Open: summary counts only. Verify actual tasks, filters, sorting, Markdown and overdue markers.
-- **To-dos create** — Open: blank form and time checks only. Verify free-text and linked tasks with correct due times.
-- **To-dos update** — Open: verify completion, rename, snooze, reschedule and timezone conversions.
+- **Lists create and read** — Partial: native creation and MCP readback of visible names and one item detail. Verify MCP typed creation, stable identity and full readback.
+- **Lists update** — Partial: MCP renamed one item and an independent client verified the change after reopening. Verify metadata, columns, select colors and rows by key and name.
+- **To-dos list** — Partial: one synthetic title observed after reopening Completed; MCP reads simulated. Verify actual tasks, filters, sorting, Markdown and overdue markers.
+- **To-dos create** — Partial: native custom task created with reminder; MCP form submission simulated. Verify free-text and linked tasks with correct due times.
+- **To-dos update** — Partial: native reminder removal and completion, MCP simulated. Verify MCP writes, rename, snooze, rescheduling and timezone conversions.
 - **Salesforce** — Open: verify record search, channel mapping in both directions, creation, linkage and applicable permission limits.
 
 ## When to stop

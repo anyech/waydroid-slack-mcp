@@ -470,3 +470,23 @@ a later check. This is the source stored with that receipt, not a fresh
 observation or proof that the original caller received the response.
 Legacy or unrecognized sources are omitted. Keep the original first-call
 status separately; do not count a replay as a new successful send.
+
+### Offline list preview
+
+Run `uv run --locked waydroid-slack-mcp --preview-list < plan.json` with a local JSON table:
+
+```json
+{"name":"Test","fields":[{"name":"Item","type":"text"},{"name":"State","type":"select","options":["New","Done"]}],"rows":[{"Item":"Example","State":"New"}]}
+```
+
+This checks a proposed table, not an existing Slack list. Supply 1–50 fields
+and an array of rows (possibly empty). Use exact column names and options.
+Supported types: text, date (YYYY-MM-DD), select and multi_select (array of
+distinct choices). No users, sharing or permissions. Only counts are returned.
+This does not access a device, create a list or guarantee Android support.
+
+For a channel thread reply with attachments, a locator-only profile is not
+enough. `reply_editor_not_configured` means the editor ID is absent or invalid;
+preparation stopped before connecting to Android. Check the calibrated
+`ids.editor` and the attachment and send button mappings. A button whose
+identifier is absent in the native UI can have an explicit null mapping.

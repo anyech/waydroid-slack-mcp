@@ -18,12 +18,12 @@ from mcp import types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 
-from . import reader
+from . import reader, todo_actions as todo
 from .pins import PinChannel
 from .android import EmptySlackSurface, DEFAULT_CLI, Android, Channel, SelfDM
-from .core import inspect_channel_attempt, create_channel_once, DeviceBusy, attachments, digest, execute, locked, message_reference, reconcile
+from .core import DumpFailure, inspect_channel_attempt, create_channel_once, DeviceBusy, attachments, digest, execute, locked, message_reference, reconcile
 from .native_format import parse
-from . import mutation
+from . import mutation, list_edit
 from .runtime_support import doctor, units
 
 
@@ -268,6 +268,7 @@ if DRAFTS:
         {key: schemas[SEND]["properties"][key] for key in ("channel_id", "message", "thread_ts")},
         ["channel_id", "message"],
     )
+    schemas[DRAFT]["properties"]["native"] = {"type":"boolean","const":True}
     schemas[DRAFT_CHECK] = schema(
         dict(schemas[DRAFT]["properties"], fresh={"type":"boolean"}), schemas[DRAFT]["required"])
     descriptions[DRAFT_CHECK] = (
@@ -276,7 +277,7 @@ if DRAFTS:
         "Does not fill or send. Cached results do not establish present state."
     )
     descriptions[DRAFT] = (
-        "Stage approved plain text in an empty native composer without pressing Send. "
+        "Stage approved plain text or native=true quote lines in an empty composer without pressing Send. "
         "May sync and show typing. Not a server save receipt. Never retry an uncertain draft."
     )
 
@@ -342,6 +343,46 @@ if EMOJI_ENABLED:
     if EMOJI_EXPAND:
         schemas[EMOJI_DIRECTORY]["properties"]["expand"] = {"type": "boolean"}
         descriptions[EMOJI_DIRECTORY] += " expand=true may expand the sheet and leave it open."
+
+LIST_READ = "slack_read_visible_list"
+LIST_TITLE = os.environ.get("WAYDROID_SLACK_LIST_TITLE", "")
+LIST_EDIT = "slack_rename_list_item"
+LIST_EDIT_SCHEMA = schema({"position": {"type": "integer", "minimum": 1},
+                           "total": {"type": "integer", "minimum": 1},
+                           "old": {"type": "string"}, "new": {"type": "string"}},
+                          ["position", "total", "old", "new"])
+LIST_WRITE = os.getenv("WAYDROID_SLACK_LIST_RENAME") == "1"
+if LIST_TITLE.strip() and LIST_WRITE:
+    schemas[LIST_EDIT] = LIST_EDIT_SCHEMA
+    descriptions[LIST_EDIT] = "Append an ASCII suffix or replace the last character to an operator-opened List item name. Requires separate expiring approval. No stable ID check."
+LIST_DETAIL = os.getenv("WAYDROID_SLACK_LIST_DETAIL") == "1"
+LIST_NAV = os.environ.get("WAYDROID_SLACK_LIST_FROM_FILES") == "1"
+if LIST_TITLE.strip():
+    schemas[LIST_READ] = schema({}, [])
+    descriptions[LIST_READ] = "Read visible names on an open, title-matched default List. Not stable identity. Empty may be a placeholder."
+
+    if LIST_DETAIL:
+        schemas[LIST_READ]["properties"]["verify_item"] = schema({
+            "position": {"type":"integer", "minimum":1},
+            "total": {"type":"integer", "minimum":1},
+            "name": {"type":"string", "pattern":"^[A-Za-z0-9_-]{1,80}$"}},
+            ["position","total","name"])
+        descriptions[LIST_READ] += " verify_item opens a unique named row, checks its position and returns."
+    if LIST_NAV:
+        schemas[LIST_READ]["properties"]["from_files"] = {"type": "boolean"}
+        descriptions[LIST_READ] += " from_files=true opens one visible recent List then returns to Files."
+
+TODO_TITLE = os.getenv("WAYDROID_SLACK_TODO_TITLE", "")
+TODO_WRITE = os.getenv("WAYDROID_SLACK_TODO_WRITE") == "1"
+if re.fullmatch(r"[A-Za-z0-9_-]{8,80}", TODO_TITLE):
+    for op in (todo.READ, *(todo.writes if TODO_WRITE else ())):
+        schemas[op] = todo.schemas[op]
+        descriptions[op] = {
+            todo.READ: "Check one visible configured custom to-do. Title match only.",
+            todo.CREATE: "Submit a prefilled custom to-do with approved local date, time and timezone.",
+            todo.CLEAR: "Clear the configured visible to-do's reminder, not the task.",
+            todo.COMPLETE: "Complete the configured visible reminder-free to-do and inspect Completed."
+        }[op]
 
 TODO_SUMMARY = "slack_read_todo_summary"
 TODO_ENABLED = os.environ.get("WAYDROID_SLACK_TODO_SUMMARY") == "1"
@@ -767,8 +808,8 @@ async def tools():
             description=descriptions[k],
             inputSchema=v,
             annotations=types.ToolAnnotations(
-                readOnlyHint=(k == PROFILE and not PROFILE_HOME) or (k == HOME_CHANNELS and not HOME_SCROLL) or k in (HEALTH, READ, SEARCH, THREAD, MEMBERS, TODO_SUMMARY, CHANNEL_HINTS, SUGGESTION, FILE_COUNT, PREVIEW) or (k == EMOJI_DIRECTORY and not (EMOJI_EXPAND or EMOJI_SCROLL)) or (k == FILE_RESULTS and not FILE_SCROLL) or (k == DETAILS and not (DETAILS_LINK or DISCOVER_HOST or TARGETS)),
-                destructiveHint=k in (CREATE_CHANNEL, EDIT, PIN, CANVAS_EDIT, mutation.DELETE),
+                readOnlyHint=(k == PROFILE and not PROFILE_HOME) or (k == HOME_CHANNELS and not HOME_SCROLL) or (k == LIST_READ and not (LIST_NAV or LIST_DETAIL)) or k in (HEALTH, READ, SEARCH, THREAD, MEMBERS, todo.READ, TODO_SUMMARY, CHANNEL_HINTS, SUGGESTION, FILE_COUNT, PREVIEW) or (k == EMOJI_DIRECTORY and not (EMOJI_EXPAND or EMOJI_SCROLL)) or (k == FILE_RESULTS and not FILE_SCROLL) or (k == DETAILS and not (DETAILS_LINK or DISCOVER_HOST or TARGETS)),
+                destructiveHint=k in (*todo.writes, LIST_EDIT, CREATE_CHANNEL, EDIT, PIN, CANVAS_EDIT, mutation.DELETE),
                 idempotentHint=k in (HEALTH, PREVIEW),
                 openWorldHint=k not in (HEALTH, PREVIEW),
             ),
@@ -778,6 +819,22 @@ async def tools():
 
 
 def normalize(name, args):
+    if name in todo.writes:
+        if name not in schemas or not Draft202012Validator(todo.schemas[name]).is_valid(args):
+            raise ValueError()
+        return dict(operation=name, title=TODO_TITLE, files=[], **args)
+
+    if name == LIST_EDIT:
+        if name not in schemas or not Draft202012Validator(LIST_EDIT_SCHEMA).is_valid(args):
+            raise ValueError()
+        old, new = args["old"], args["new"]
+        replace_last = len(old) == len(new) > 1 and old[:-1] == new[:-1]
+        if (not all(re.fullmatch("[A-Za-z0-9_-]{1,80}", v) for v in (old,new)) or old == new
+                or not (new.startswith(old) or replace_last) or args["position"] > args["total"]
+                or any(type(args[k]) is not int for k in ("position", "total"))):
+            raise ValueError()
+        return dict(operation="rename_list_item", title=LIST_TITLE, files=[], **args)
+
     if name in (CREATE_CHANNEL, CHECK_CHANNEL):
         if name not in schemas or PINNED_ROWS is not None:
             raise ValueError("disabled")
@@ -839,6 +896,10 @@ def normalize(name, args):
         raise ValueError()
     if args.get("native"):
         markup = args["message"]
+        if name in (DRAFT, DRAFT_CHECK):
+            kinds = {kind for kind, _, _ in parse(markup)}
+            if "quote" not in kinds or not kinds <= {"quote", "text"}:
+                raise ValueError("quote_draft_only")
         args = dict(
             args,
             native=markup,
@@ -884,7 +945,7 @@ def dispatch(name, args):
             except (ValueError, KeyError, TypeError):
                 pass
         return {"status": "unavailable", "reason": "disabled_or_invalid"}
-    if name in (READ, SEARCH, THREAD, MEMBERS, TODO_SUMMARY, HOME_CHANNELS, PROFILE, EMOJI_DIRECTORY, CHANNEL_HINTS, SUGGESTION, QUERY_HINTS, DETAILS, MEMBER_SCAN, WORKSPACE_SEARCH, FILE_COUNT, FILE_RESULTS, FILE_IDENTITY, CANVAS, FILE_PREVIEW) or name in SCANS:
+    if name in (READ, SEARCH, THREAD, MEMBERS, LIST_READ, todo.READ, TODO_SUMMARY, HOME_CHANNELS, PROFILE, EMOJI_DIRECTORY, CHANNEL_HINTS, SUGGESTION, QUERY_HINTS, DETAILS, MEMBER_SCAN, WORKSPACE_SEARCH, FILE_COUNT, FILE_RESULTS, FILE_IDENTITY, CANVAS, FILE_PREVIEW) or name in SCANS:
         if name not in schemas or not Draft202012Validator(schemas[name]).is_valid(
             args
         ):
@@ -923,6 +984,14 @@ def dispatch(name, args):
                         return {"status": "unavailable", "reason": "disabled_or_invalid"}
                     return reader.visible_custom_emoji(reader.open_device(), expand=args.get("expand", False),
                                                        pages=args.get("pages"), cursor=args.get("cursor"))
+                if name == LIST_READ:
+                    if args.get("from_files"):
+                        return reader.list_from_files(reader.open_device(), LIST_TITLE, args.get("verify_item"))
+                    return reader.read_list(reader.open_device(), LIST_TITLE, args.get("verify_item"))
+                if name == todo.READ:
+                    device = reader.open_device()
+                    state, _, _ = todo.observe(device, device.view(), TODO_TITLE)
+                    return dict(status="ok", state=state, complete=False, evidence="visible_title")
                 if name == TODO_SUMMARY:
                     return reader.todo_summary(reader.open_device())
                 if name == HOME_CHANNELS:
@@ -1041,6 +1110,8 @@ def dispatch(name, args):
                 return reader.read(TITLE, args.get("query", ""))
         except DeviceBusy:
             return {"status": "unavailable", "reason": "device_busy"}
+        except DumpFailure as error:
+            return {"status":"unavailable", "reason":"screen_unverified"} | error.detail("read")
         except reader.NoSafeMargin:
             return {"status": "unavailable", "reason": "message_margin_unavailable"}
         except reader.HomeLoading:
@@ -1096,6 +1167,10 @@ def dispatch(name, args):
         return {"status": failure, "reason": "approval_required"}
     profile = grant.get("profile") if isinstance(grant, dict) else None
     mode = profile.get("mode") if isinstance(profile, dict) else None
+    if name in todo.writes:
+        return todo.run(req, grant, STATE)
+    if name == LIST_EDIT:
+        return list_edit.rename(req, grant, STATE)
     if name == CHECK_CHANNEL:
         def observe(target, host):
             return reader.verified_channel_details(
@@ -1229,6 +1304,12 @@ async def check():
             "WAYDROID_SLACK_SUGGESTION_HANDLE": SUGGESTION_HANDLE,
             "WAYDROID_SLACK_HOME_WORKSPACE": HOME_WORKSPACE,
             "WAYDROID_SLACK_SCAN_HOME": "1" if HOME_SCROLL else "",
+            "WAYDROID_SLACK_LIST_DETAIL": "1" if LIST_DETAIL else "",
+            "WAYDROID_SLACK_LIST_FROM_FILES": "1" if LIST_NAV else "",
+            "WAYDROID_SLACK_LIST_RENAME": "1" if LIST_WRITE else "",
+            "WAYDROID_SLACK_LIST_TITLE": LIST_TITLE,
+            "WAYDROID_SLACK_TODO_WRITE": "1" if TODO_WRITE else "",
+            "WAYDROID_SLACK_TODO_TITLE": TODO_TITLE,
             "WAYDROID_SLACK_TODO_SUMMARY": "1" if TODO_ENABLED else "",
             "WAYDROID_SLACK_PROFILE_NAME": PROFILE_NAME,
             "WAYDROID_SLACK_PROFILE_HOME": PROFILE_HOME,
@@ -1389,6 +1470,7 @@ def main():
                       help="Compare the empty to-do form with a timed custom create request on stdin; never submit")
     mode.add_argument("--inspect-todo-time", action="store_true",
                       help="Open and dismiss the calendar on an empty to-do form; never submit")
+    mode.add_argument("--preview-list", action="store_true", help="Validate a local table on stdin; no device access")
     mode.add_argument("--preview-todo", choices=("list", "create", "update"),
                       help="Normalize to-do arguments from stdin locally; never submit")
     mode.add_argument("--render-todos", action="store_true",
@@ -1510,6 +1592,13 @@ def main():
             print(render_pages(packet["pages"], packet["timezone"], packet["now"]))
         except (ValueError, TypeError, KeyError, OSError, OverflowError):
             raise SystemExit("Invalid or incomplete to-do trace") from None
+        return
+    if args.preview_list:
+        from .lists import preview as preview_list
+        try:
+            print(json.dumps(preview_list(sys.stdin)))
+        except (ValueError, RecursionError):
+            raise SystemExit("invalid_list_request") from None
         return
     if args.preview_todo:
         from .todos import preview as todo_preview
@@ -1634,10 +1723,13 @@ def main():
                     reason = "candidate_unavailable_check_draft"
                     result["members"] = ui.calibrate(packet["handles"])
             print(json.dumps(result, ensure_ascii=False))
+        except DumpFailure as error:
+            sys.exit(json.dumps({"status":"unavailable", "reason":reason} | error.detail("locate")))
         except Exception:  # noqa: BLE001 — never print UI content
             issue = getattr(ui, "issue", None)
             if issue in (
                 "target_not_verified",
+                "thread_open", "message_menu_open",
                 "parent_not_visible",
                 "invalid_peer_navigation",
                 "witness_ts_required",
@@ -1705,7 +1797,7 @@ def main():
             packet = json.load(sys.stdin)
             if set(packet) != {"name", "arguments"} or packet["name"] not in (
                 SEND,
-                PIN, PINS, REACTORS, SCHEDULE, CANVAS_EDIT, mutation.DELETE, CREATE_CHANNEL,
+                PIN, PINS, REACTORS, SCHEDULE, CANVAS_EDIT, mutation.DELETE, CREATE_CHANNEL, LIST_EDIT, *todo.writes,
                 DRAFT,
                 EDIT,
                 REACT,

@@ -9,7 +9,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from .core import ExpiredBeforeFirstGesture, sha
+from .core import DumpFailure, ExpiredBeforeFirstGesture, sha
 from .native_format import NativeComposer, parse
 from .runtime_support import ensure_session, mobilecli
 
@@ -255,7 +255,7 @@ def command(*args, env=None):
         args,
         stdin=sp.DEVNULL,
         stdout=sp.PIPE,
-        stderr=sp.STDOUT if args[:2] == ("adb", "connect") else sp.DEVNULL,
+        stderr=sp.STDOUT if args[:2] == ("adb", "connect") else (sp.PIPE if args[:3] == (CLI, "dump", "ui") else sp.DEVNULL),
         check=True,
         timeout=12,
         env=env,
@@ -388,7 +388,12 @@ class Android:
         self.issue = None
 
     def cli(self, *a):
-        r = json.loads(command(CLI, *a, env=self.env))
+        try:
+            r = json.loads(command(CLI, *a, env=self.env))
+        except sp.CalledProcessError as error:
+            if a[:2] != ("dump", "ui"):
+                raise
+            raise DumpFailure(error) from None
         require(r["status"] == "ok")
         return r.get("data")
 
@@ -398,7 +403,16 @@ class Android:
     def view(self):
         self.unlocked()
         require(self.foreground() == SLACK)
-        nodes = list(walk(self.cli("dump", "ui")["elements"]))
+        for attempt in range(2):
+            try:
+                nodes = list(walk(self.cli("dump", "ui")["elements"]))
+                break
+            except DumpFailure as fault:
+                if attempt or fault.category not in ("reset", "pipe"):
+                    raise
+                time.sleep(.2)
+                self.unlocked()
+                require(self.foreground() == SLACK)
         require(self.foreground() == SLACK and nodes)
         return nodes
 
@@ -433,7 +447,7 @@ class Android:
             }
         except EmptySlackSurface:
             return report | {"reason": "slack_surface_empty"}
-        except (ValueError, KeyError, OSError, sp.SubprocessError, TypeError):
+        except (ValueError, KeyError, OSError, sp.SubprocessError, TypeError, DumpFailure):
             return report | {
                 "reason": getattr(self, "issue", None) or "runtime_unavailable"
             }
@@ -453,6 +467,12 @@ class Android:
             self.empty(nodes)
             row = self.row(nodes, self.p["anchor"], self.anchor_author())
             require(row == reaction_row and self.reaction_chip(row, False) is current)
+        todo_target = getattr(self, "_todo_target", None)
+        if todo_target is not None:
+            require(todo_target(list(walk(elements))) is current)
+        list_check = getattr(self, "_list_editor_check", None)
+        if list_check is not None:
+            require(list_check(list(walk(elements))) is current)
         schedule_frame = getattr(self, "_schedule_frame", None)
         if schedule_frame is not None:
             require(schedule_frame(list(walk(elements))) is current)
@@ -1325,7 +1345,7 @@ class SelfDM(NativeComposer, Android):
         # the SAME draft for the independent broadcast and button checks.
         require(getattr(self, "thread_bound", None) == self.req["thread_ts"])
         text = self.editor_value(control(nodes, "message_input_field"))
-        if text != self.req["text"]:
+        if text != self.req["text"] or text == getattr(self, "_mention_query", None):
             require(
                 text
                 and (
@@ -1814,6 +1834,14 @@ class SelfDM(NativeComposer, Android):
             require(p.get("replace_plain") is True)
         if req.get("ts") and not req.get("emoji"):
             self.display_request(req, p)
+        # A locator-only profile may have no calibrated composer. Reject it
+        # before navigating; readback and anchor-only checks remain independent.
+        if isinstance(self, Channel) and req.get("thread_ts") and files:
+            ids = p.get("ids")
+            editor = ids.get("editor") if isinstance(ids, dict) else None
+            if not isinstance(editor, str) or not editor.strip():
+                self.issue = "reply_editor_not_configured"
+                raise ValueError(self.issue)
         self.bind(req, p)
         if isinstance(self, Channel) and "search_workspace" in p:
             self.search_reply_channel()
@@ -1854,6 +1882,8 @@ class SelfDM(NativeComposer, Android):
         require(
             e.get("focused") and e["text"] == (p["anchor"] if req.get("ts") else "")
         )
+        if req.get("stage_draft"):
+            self.reserve_draft()
         if "native" in req:
             if req.get("ts"):
                 require(p.get("replace_plain") is True)
@@ -1863,8 +1893,6 @@ class SelfDM(NativeComposer, Android):
             self.compose()
             self.issue = None
         else:
-            if req.get("stage_draft"):
-                self.reserve_draft()
             self.fill(req["text"])
         for name, data in files.items():
             self.attach(name, data)
@@ -1874,7 +1902,8 @@ class SelfDM(NativeComposer, Android):
 
     def check_draft(self, req, profile):
         """Only inspect the already open composer and copy its visible anchor link."""
-        require(req.get("stage_draft") is True)
+        # A leading space after reopening cannot prove native quote formatting.
+        require(req.get("stage_draft") is True and "native" not in req)
         p = profile | {"start_session": False, "auto_open": False,
                        "repair_session": False, "reconnect_serial": None}
         self.bind(req, p)
@@ -2599,8 +2628,12 @@ class Channel(SelfDM):
             self.check_header(u)
         except (ValueError, KeyError, IndexError):
             self.issue = "target_not_verified"
+            if any(x.get("identifier") == "com.Slack:id/message_details_toolbar" for x in u):
+                self.issue = "thread_open"
+            if {"Reply", "Copy link to message"} <= {label(x) for x in u}:
+                self.issue = "message_menu_open"
             raise
-        if getattr(self, "issue", None) == "target_not_verified":
+        if getattr(self, "issue", None) in ("target_not_verified", "thread_open", "message_menu_open"):
             self.issue = None
 
     def check_header(self, u):

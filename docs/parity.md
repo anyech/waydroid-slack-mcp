@@ -59,13 +59,20 @@ The adapter uses the Android app, not Slack API tokens or server receipts.
   not workspace-wide completeness. See [operator options](../README.md#visible-custom-emoji-labels-optional).
 - **Reactions and pins:** one actor and two different emoji tabs were
   verified, not complete multi-user coverage. See pin restrictions below.
-- **Lists:** Files showed a List card and the New List option. No list
-  was opened or created. List fields, items, updates and sharing remain
-  unverified. A title or type icon is not a stable list identity.
+- **Lists:** Native Android creation produced three blank rows. Two were
+  populated, the first renamed, and both values verified after reopening.
+  Separately, the portable MCP client opened the recent List from Files,
+  read two names and one blank placeholder, verified the first item in
+  detail and returned to Files. A wrong title released no data. This is
+  not stable ID verification. MCP renamed one item after a no-submit focus failure; independent reopen verified it; typed
+  creation, full field coverage and sharing remain unverified.
 - **To-dos:** the native Added by you count and visible file-card count
   were observed without returning task names. The empty custom editor and
   the displayed reminder minute were checked, including a one-minute
-  mismatch. No complete task inventory or native create/update verification.
+  mismatch. A private synthetic Android item was created with a future reminder,
+  the reminder cleared and the item completed. Reopening Completed found
+  the original title once. No rename action was found. The MCP lifecycle
+  passed synthetic stdio only; full task inventory is unverified.
 - **Other surfaces:** no full Canvas or Salesforce parity.
 
 Verification: run the unittest suite and acceptance scripts with uv. Synthetic

@@ -307,13 +307,19 @@ identical official formatting. Keep titles and traces private.
 
 Set WAYDROID_SLACK_DRAFTS=1 for both the server and operator digest command.
 Use a fresh approval specifically for slack_stage_draft with channel_id,
-message and optionally thread_ts. Only plain text is accepted. The tool
+message and optionally thread_ts. Plain text is the default. For native
+quote paragraphs set native=true and start each quoted line with `> `.
+This mode requires at least one quote; no structured mentions, titled
+links, heading flag, attachments or broadcast are accepted. The tool
 requires an empty composer and leaves the text there without tapping Send.
 Typing may be visible and Slack may sync the draft. Do not use as a dry run.
 It may block later automation until a human resolves the draft.
 
 draft_staged means the native composer matched, not that Slack persisted
 a draft. Replayed results describe the original attempt, not current state.
+For native quotes, fresh or unresolved checks cannot establish formatting
+from visible text alone. Inspect manually; never restage an uncertain draft.
+The following fresh composer checks are for plain text.
 On draft_unknown or timeout, wait for the original call to finish. With the
 same grant and arguments, slack_check_draft can inspect the open composer
 once. On a recorded success, the default check replays the old result.
@@ -1423,3 +1429,71 @@ the bottom edge. No names, authors or file contents are returned. Device
 calibration found New List and New Canvas on the Create File sheet; neither
 was selected. This does not establish list creation, access to items, or
 complete inventory.
+
+### Visible Slack List names (experimental)
+
+Set WAYDROID_SLACK_LIST_TITLE to the exact title to expose slack_read_visible_list
+with no arguments. Open and verify the intended List manually first: titles are
+not unique and this tool does not verify workspace or stable identity. No taps,
+scrolling or writes. Supports the English All items view with all displayed rows
+visible, unchecked, comma-free names and blank assignee/date fields. The strings
+in displayed_names preserve the UI placeholder Empty, not a guaranteed null.
+A private Android sample returned two edited/test names and one placeholder;
+a different configured title returned no data. Always complete=false.
+
+Optionally set WAYDROID_SLACK_LIST_FROM_FILES=1 and pass from_files=true
+to slack_read_visible_list. Start on the intended workspace's Files screen
+with a uniquely titled List visible under Recently viewed. This navigates
+and may change recent ordering; it does not edit the List. On success it
+rechecks the card after returning and reports returned_to_files=true.
+On failure inspect the current screen. No workspace or stable ID guarantee.
+Android stdio check: two synthetic names and one placeholder matched after
+navigation; wrong title released no rows.
+
+### Experimental List item rename (limited Android validation)
+
+Set WAYDROID_SLACK_LIST_RENAME=1 and WAYDROID_SLACK_LIST_TITLE to enable
+slack_rename_list_item. Manually verify the workspace and open the exact item
+detail first. Titles and positions are not stable IDs. Use only isolated test
+data. The operation appends a suffix or replaces the last character of a name of at least two characters; both names must contain only
+ASCII letters, digits, underscores or hyphens, at most 80 characters.
+Example preview input (use --preview, not a grant):
+
+    {"name":"slack_rename_list_item","arguments":{"position":1,"total":3,"old":"Alpha","new":"AlphaV2"}}
+
+Require a separate expiring grant with profile.mode=rename_list_item. The
+digest binds the configured title and arguments. A pending reservation precedes
+input. Unknown means inspect the item and editor manually; don't retry or
+issue another grant. Success verifies only the detail screen, not persistence
+after reopening. Replay is historical. No item creation, deletion or sharing.
+
+For an independent readback, enable WAYDROID_SLACK_LIST_DETAIL=1 and pass
+`verify_item` (e.g. `{"name":"AlphaV2","position":1,"total":3}`) to
+slack_read_visible_list. Requires all rows visible and a unique non-placeholder
+ASCII name. Opens the row, checks its detail, returns and compares the list.
+On Android the first synthetic item matched and navigation returned to Files.
+One final-character rename was separately confirmed by MCP and checked after reopening through an independent client. The other two displayed rows were unchanged. No stable ID was verified.
+
+### Custom to-do lifecycle (experimental, disabled by default)
+
+Set WAYDROID_SLACK_TODO_TITLE to a unique test title (8–80 ASCII letters,
+digits, hyphens or underscores). On a manually verified account, use
+slack_check_todo with {} on Added by you or Completed. Only a visible exact
+match is supported. This is NOT a stable task ID or a complete list.
+Do not use on shared, ambiguous or unverified screens.
+
+WAYDROID_SLACK_TODO_WRITE=1 also exposes three actions. Each needs its own
+expiring grant with profile.mode=todo and a digest from --preview:
+- slack_create_todo: prepare the custom Android form manually with the
+  configured title, date and time. Pass e.g. {"local":"2030-01-15T14:00-08:00",
+  "timezone":"America/Los_Angeles"}. This creates a real reminder. Use
+  only a fresh title; the form cannot prove absence in the account.
+- slack_clear_todo_reminder with {}: on Added by you, clear the reminder,
+  not the task. If this fails the reminder may still fire.
+- slack_complete_todo with {}: finish a reminder-free task, then navigate
+  to Completed. This changes the selected tab.
+
+Do not resubmit unknown outcomes. Inspect the visible task independently.
+Grant replays are historical. Native UI steps were observed separately;
+the integrated MCP path has synthetic stdio evidence only (acceptance_todo.py).
+No rename, delete, automatic form filling or arbitrary reminder scheduling.

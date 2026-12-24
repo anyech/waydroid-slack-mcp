@@ -46,14 +46,33 @@ class DeviceBusy(BlockingIOError):
     """The shared Waydroid lease is already held."""
 
 
+class DumpFailure(Exception):
+    def __init__(self, error):
+        super().__init__("ui_dump_failed")
+        message = (error.stderr or b"")[:4096].lower()
+        self.code = error.returncode
+        self.category = next((kind for token, kind in (
+            (b"permission denied","permission"), (b"unauthorized","unauthorized"),
+            (b"device offline","offline"), (b"timed out","timeout"),
+            (b"connection reset by peer","reset"), (b"broken pipe","pipe"))
+            if token in message), "other")
+
+    def detail(self, stage):
+        return {"dump_failure": dict(stage=stage, category=self.category, exit_code=self.code)}
+
+
 @contextmanager
 def locked(root):
     root.mkdir(mode=0o700, exist_ok=True, parents=True)
     with (root / "device.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise DeviceBusy() from exc
+        for attempt in range(4):
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as error:
+                if attempt == 3:
+                    raise DeviceBusy() from error
+                time.sleep(0.1)
         yield
 
 
@@ -224,6 +243,7 @@ def execute(req, grant, root, state, ui):
     draft_unknown = {"status": "draft_unknown", "reason": "inspect_composer_do_not_retry"}
     if canvas:
         draft_unknown = {"status":"canvas_unknown","reason":"inspect_canvas_do_not_retry"}
+    stage = "prepare"
     uncertain = False
     try:
         with locked(state):
@@ -342,6 +362,7 @@ def execute(req, grant, root, state, ui):
             durable(pending, f"{fingerprint}:{stamp}")
             uncertain = True
             ui.started_us = ui.native_since = stamp
+            stage = "submit"
             ready = time.monotonic_ns()
             ui.deadline = grant.get("expires_at")
             try:
@@ -356,6 +377,7 @@ def execute(req, grant, root, state, ui):
                 pending.unlink()
                 return reject("approval_expired_check_draft")
             sent = time.monotonic_ns()
+            stage = "verify"
             verified = ui.verify()
             end = time.monotonic_ns()
             timing = {
@@ -369,7 +391,14 @@ def execute(req, grant, root, state, ui):
                 else {"status": "unknown", "reason": "reconcile_before_retry"}
             )
             return outcome | {"timing_ms": timing}
-    except BlockingIOError:
+    except DumpFailure as error:
+        if not uncertain:
+            return reject("preflight_failed_check_draft") | error.detail(stage)
+        if scheduled or draft:
+            return (pending_schedule if scheduled else draft_unknown) | error.detail(stage)
+        return ({"status":"unknown","reason":"reconcile_before_retry"}
+                | verification_detail(ui) | error.detail(stage))
+    except DeviceBusy:
         if not uncertain:
             return reject("device_busy")
     except Exception:  # noqa: BLE001 — transport failures must never expose a draft or invite retry
@@ -489,7 +518,9 @@ def reconcile(req, grant, root, state, ui, *, fresh_canvas=False, fresh_draft=Fa
             )
             if ui.reconcile(req, grant["profile"]):
                 return confirmed(done, fingerprint, req, grant["profile"], ui, "native_ui_reconcile")
-    except BlockingIOError:
+    except DumpFailure as error:
+        return unknown | verification_detail(ui) | error.detail("reconcile")
+    except DeviceBusy:
         return reject("device_busy")
     except Exception:  # noqa: BLE001 — never leak message text or invite a resend
         if "fingerprint" not in locals():

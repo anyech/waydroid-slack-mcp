@@ -2289,26 +2289,8 @@ def check_layout(device, kind, config):
     """Return only structural evidence from the same guards used by reads."""
     report = {"status": "matched", "layout": kind}
     if kind == "files-home":
-        root = one(n for n in device.view() if n.get("identifier") == "android:id/content")
-        children = root["children"]
-        title = one(n for n in children if n.get("type") == "android.widget.TextView"
-                    and label(n) == "Files" and device.visible(n))
-        section = one(n for n in children if n.get("clickable") and device.visible(n)
-                      and len(n.get("children") or []) == 1
-                      and label(n["children"][0]) == "Recently viewed")
-        require(title["rect"]["y"] < section["rect"]["y"])
-        top = section["rect"]["y"] + section["rect"]["height"]
-        counts = {"Canvas":0, "List":0}
-        for row in children:
-            fields = row.get("children") or []
-            if not (len(fields) == 3 and row.get("clickable") and device.visible(row)
-                    and row["rect"]["y"] + row["rect"]["height"] < device.size[1]
-                    and row["rect"]["y"] >= top and all(viewport(device,row)(c) for c in fields)):
-                continue
-            icon, name, meta = fields
-            if (icon.get("type") == "android.view.View" and label(icon) in counts
-                    and all(c.get("type") == "android.widget.TextView" and label(c) for c in (name,meta))):
-                counts[label(icon)] += 1
+        _, cards = files_cards(device)
+        counts = {key: sum(kind == key for kind, _ in cards) for key in ("List", "Canvas")}
         return report | dict(visible_lists=counts["List"],visible_canvases=counts["Canvas"],complete=False)
     if kind == "todo-editor":
         nodes = device.view()
@@ -2812,3 +2794,121 @@ def inspect_todo_time(device):
     require(form()[1] == fields and zone() == before)
     return dict(status="matched", displayed_local=reminder_time(*fields,selected,before),
                 timezone=before,submitted=False)
+
+
+def visible_list(device, title, *, snapshot=None):
+    """Only the default English view with blank assignee and date fields."""
+    nodes = [n for n in (device.view() if snapshot is None else snapshot) if device.visible(n)]
+    def unique(text):
+        return one(n for n in nodes if label(n) == text)
+
+    header = unique(title)
+    require(title.strip() and header.get("type") == "android.view.View"
+            and header["rect"]["y"] < 95 and header is not unique("Open more actions"))
+    top = unique("All items")["rect"]["y"]
+    unique("Add Item")
+    footer = one(n for n in nodes if re.fullmatch(r"[0-9]+ of [0-9]+ items", label(n)))
+    shown, total = map(int, label(footer).split()[::2])
+    names = []
+    for n in nodes:
+        if not label(n).startswith("Completed,"):
+            continue
+        rect = n["rect"]
+        require(n.get("type") == "android.view.View" and top < rect["y"]
+                and rect["y"] + rect["height"] <= footer["rect"]["y"])
+        match = re.fullmatch(r"Completed, Not checked\., Name, ([^,\n]+)\., Assignee, Empty\., Due Date, Empty\.", label(n))
+        require(match)
+        names.append(match[1])
+        top = rect["y"] + rect["height"]
+    require(0 < len(names) == shown <= total)
+    return dict(status="ok", scope="visible_list", displayed_names=names,
+                displayed_total=total, complete=False)
+
+
+def files_cards(device):
+    root = one(n for n in device.view() if n.get("identifier") == "android:id/content")
+    children = root["children"]
+    title = one(n for n in children if n.get("type") == "android.widget.TextView"
+                and label(n) == "Files" and device.visible(n))
+    section = one(n for n in children if n.get("clickable") and device.visible(n)
+                  and len(n.get("children") or []) == 1
+                  and label(n["children"][0]) == "Recently viewed")
+    require(title["rect"]["y"] < section["rect"]["y"])
+    top = section["rect"]["y"] + section["rect"]["height"]
+    cards = []
+    for row in children:
+        fields = row.get("children") or []
+        if not (len(fields) == 3 and row.get("clickable") and device.visible(row)
+                and row["rect"]["y"] + row["rect"]["height"] < device.size[1]
+                and row["rect"]["y"] >= top and all(viewport(device,row)(c) for c in fields)):
+            continue
+        icon, name, meta = fields
+        if (icon.get("type") == "android.view.View" and label(icon) in ("Canvas", "List")
+                and all(c.get("type") == "android.widget.TextView" and label(c) for c in (name,meta))):
+            cards.append((label(icon), row))
+    return children, cards
+
+
+def list_card(device, title):
+    children, cards = files_cards(device)
+    # Count duplicates even when a second row is clipped or disabled.
+    target = one(row for row in children if len(row.get("children") or []) >= 2
+                 and label(row["children"][1]).rstrip("\n") == title)
+    require(any(kind == "List" and row is target for kind, row in cards))
+    return target
+
+
+def item_detail(device, req, name):
+    nodes = [n for n in device.view() if device.visible(n)]
+    def text(s):
+        return one(n for n in nodes if label(n) == s)
+    text("Item")
+    back = text("Back")
+    text(req["title"] + "\n")
+    text(f"{req['position']} of {req['total']}")
+    title = text(name + "\n")
+    require(title["type"] == "android.widget.TextView")
+    return title, back
+
+
+def read_list(device, title, verify=None):
+    nodes = device.view()
+    result = visible_list(device, title, snapshot=nodes)
+    if verify is None:
+        return result
+    pos, total, name = verify["position"], verify["total"], verify["name"]
+    names = result["displayed_names"]
+    require(type(pos) is int and type(total) is int and 1 <= pos <= total
+            and total == len(names) == result["displayed_total"]
+            and name != "Empty" and names.count(name) == 1 and names[pos-1] == name)
+    row = one(n for n in nodes if label(n).startswith(
+        f"Completed, Not checked., Name, {name}., Assignee, ") and device.visible(n))
+    device.tap(row)
+    _, back = item_detail(device, dict(title=title, position=pos, total=total), name)
+    require(back["rect"]["y"] < 95)
+    device.tap(back)
+    require(visible_list(device, title) == result)
+    return result | {"verified_position": pos}
+
+
+def list_from_files(device, title, verify=None):
+    card = list_card(device, title)
+    require(card == list_card(device, title))
+    device.tap(card)
+    for attempt in range(5):
+        nodes = device.view()
+        if any(label(n) == "All items" for n in nodes):
+            break
+        time.sleep(.3)
+    result = read_list(device, title, verify)
+    nodes = device.view()
+    require(any(label(n) == title and n["rect"]["y"] < 95 for n in nodes))
+    back = one(n for n in nodes if label(n) == "Back" and device.visible(n)
+               and n["rect"]["y"] < 95)
+    device.tap(back)
+    for attempt in range(5):
+        if any(label(n) == "Recently viewed" for n in device.view()):
+            break
+        time.sleep(.3)
+    list_card(device, title)
+    return result | {"returned_to_files": True}
